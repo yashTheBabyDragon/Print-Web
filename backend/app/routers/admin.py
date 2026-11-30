@@ -27,6 +27,7 @@ from app.models import (
     JobStatus,
     OrcaProfile,
     PrintJob,
+    PrintJobPart,
     Printer,
     PrinterSlot,
     ProfileKind,
@@ -712,7 +713,8 @@ def admin_patch_printer(
         for idx, slot in list(existing_by_idx.items()):
             if idx > target_count:
                 in_use = db.scalar(select(func.count(PrintJob.id)).where(PrintJob.slot_id == slot.id))
-                if not in_use:
+                part_in_use = db.scalar(select(func.count(PrintJobPart.id)).where(PrintJobPart.slot_id == slot.id))
+                if not in_use and not part_in_use:
                     db.delete(slot)
 
     db.commit()
@@ -3412,6 +3414,8 @@ def admin_list_approvals(
             selectinload(PrintJob.printer),
             selectinload(PrintJob.slot).selectinload(PrinterSlot.filament),
             selectinload(PrintJob.filament),
+            selectinload(PrintJob.parts).selectinload(PrintJobPart.slot).selectinload(PrinterSlot.filament),
+            selectinload(PrintJob.parts).selectinload(PrintJobPart.filament),
         )
         .order_by(PrintJob.submitted_at.asc(), PrintJob.id.asc())
     )
@@ -3424,6 +3428,8 @@ def admin_list_approvals(
             selectinload(PrintJob.printer),
             selectinload(PrintJob.slot).selectinload(PrinterSlot.filament),
             selectinload(PrintJob.filament),
+            selectinload(PrintJob.parts).selectinload(PrintJobPart.slot).selectinload(PrinterSlot.filament),
+            selectinload(PrintJob.parts).selectinload(PrintJobPart.filament),
         )
         .order_by(PrintJob.reviewed_at.desc(), PrintJob.id.desc())
         .limit(30)
@@ -3457,6 +3463,8 @@ async def admin_decide_approval(
             selectinload(PrintJob.printer),
             selectinload(PrintJob.slot).selectinload(PrinterSlot.filament),
             selectinload(PrintJob.filament),
+            selectinload(PrintJob.parts).selectinload(PrintJobPart.slot).selectinload(PrinterSlot.filament),
+            selectinload(PrintJob.parts).selectinload(PrintJobPart.filament),
         )
     )
     if job is None:

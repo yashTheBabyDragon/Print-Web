@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -11,6 +12,8 @@ from app.schemas import (
     AdminPrinterOut,
     BoundingBoxOut,
     JobDetail,
+    JobPartOut,
+    JobUsedFilamentOut,
     PrinterOut,
     PrinterSlotOut,
     SystemSettingsOut,
@@ -65,6 +68,27 @@ def serialize_admin_printer(printer: Printer) -> AdminPrinterOut:
     )
 
 
+def _bbox_out(
+    min_x: float,
+    max_x: float,
+    min_y: float,
+    max_y: float,
+    min_z: float,
+    max_z: float,
+) -> BoundingBoxOut:
+    return BoundingBoxOut(
+        min_x=min_x,
+        max_x=max_x,
+        min_y=min_y,
+        max_y=max_y,
+        min_z=min_z,
+        max_z=max_z,
+        size_x_mm=round(max_x - min_x, 3),
+        size_y_mm=round(max_y - min_y, 3),
+        size_z_mm=round(max_z - min_z, 3),
+    )
+
+
 def serialize_job(
     db: Session,
     job: PrintJob,
@@ -95,6 +119,96 @@ def serialize_job(
         elif job.status == JobStatus.SLICING.value:
             queue_pos = 0
 
+    job_bbox = _bbox_out(
+        job.bbox_min_x,
+        job.bbox_max_x,
+        job.bbox_min_y,
+        job.bbox_max_y,
+        job.bbox_min_z,
+        job.bbox_max_z,
+    )
+
+    serialized_parts: list[JobPartOut] = []
+    raw_parts = sorted(list(getattr(job, "parts", []) or []), key=lambda p: (p.sort_order, p.id))
+    for part in raw_parts:
+        p_slot = part.slot
+        p_fil = part.filament or (p_slot.filament if p_slot else None)
+        serialized_parts.append(
+            JobPartOut(
+                id=part.id,
+                sort_order=part.sort_order,
+                name=part.name,
+                original_filename=part.original_filename,
+                mesh_url=f"/api/jobs/{job.id}/parts/{part.id}/mesh",
+                slot_id=part.slot_id,
+                slot_index=p_slot.slot_index if p_slot else 1,
+                slot_label=p_slot.label if p_slot else "",
+                filament_id=p_fil.id if p_fil else None,
+                filament_name=p_fil.name if p_fil else None,
+                filament_material=p_fil.material if p_fil else None,
+                filament_color_hex=p_fil.color_hex if p_fil else None,
+                pos_x_mm=part.pos_x_mm,
+                pos_y_mm=part.pos_y_mm,
+                quat_x=part.quat_x,
+                quat_y=part.quat_y,
+                quat_z=part.quat_z,
+                quat_w=part.quat_w,
+                scale=part.scale,
+                bbox=_bbox_out(
+                    part.bbox_min_x,
+                    part.bbox_max_x,
+                    part.bbox_min_y,
+                    part.bbox_max_y,
+                    part.bbox_min_z,
+                    part.bbox_max_z,
+                ),
+            )
+        )
+
+    if not serialized_parts:
+        serialized_parts.append(
+            JobPartOut(
+                id=job.id,
+                sort_order=0,
+                name=Path(job.original_filename).stem or "model",
+                original_filename=job.original_filename,
+                mesh_url=f"/api/jobs/{job.id}/mesh",
+                slot_id=job.slot_id,
+                slot_index=job.slot.slot_index if job.slot else 1,
+                slot_label=job.slot.label if job.slot else "",
+                filament_id=filament.id if filament else None,
+                filament_name=filament.name if filament else None,
+                filament_material=filament.material if filament else None,
+                filament_color_hex=filament.color_hex if filament else None,
+                pos_x_mm=job.pos_x_mm,
+                pos_y_mm=job.pos_y_mm,
+                quat_x=job.quat_x,
+                quat_y=job.quat_y,
+                quat_z=job.quat_z,
+                quat_w=job.quat_w,
+                scale=job.scale,
+                bbox=job_bbox,
+            )
+        )
+
+    used_by_slot: dict[int, JobUsedFilamentOut] = {}
+    for sp in serialized_parts:
+        if sp.slot_id not in used_by_slot:
+            used_by_slot[sp.slot_id] = JobUsedFilamentOut(
+                slot_id=sp.slot_id,
+                slot_index=sp.slot_index,
+                slot_label=sp.slot_label,
+                filament_id=sp.filament_id,
+                filament_name=sp.filament_name,
+                material=sp.filament_material,
+                color_hex=sp.filament_color_hex,
+            )
+    used_filaments = sorted(used_by_slot.values(), key=lambda f: (f.slot_index, f.slot_id))
+    part_count = len(serialized_parts)
+    is_multicolor = len(used_filaments) >= 2
+    first_filename = serialized_parts[0].original_filename or job.original_filename
+    display_filename = f"{first_filename} (+{part_count - 1})" if part_count > 1 else first_filename
+
     return JobDetail(
         id=job.id,
         user_id=job.user_id,
@@ -112,7 +226,7 @@ def serialize_job(
         filament_material=filament.material if filament else None,
         filament_color_hex=filament.color_hex if filament else None,
         status=job.status,
-        original_filename=job.original_filename,
+        original_filename=display_filename,
         oriented_mesh_url=f"/api/jobs/{job.id}/mesh",
         gcode_filename=job.gcode_filename,
         gcode_url=f"/api/jobs/{job.id}/gcode" if job.sliced_output_path else None,
@@ -123,17 +237,11 @@ def serialize_job(
         quat_z=job.quat_z,
         quat_w=job.quat_w,
         scale=job.scale,
-        bbox=BoundingBoxOut(
-            min_x=job.bbox_min_x,
-            max_x=job.bbox_max_x,
-            min_y=job.bbox_min_y,
-            max_y=job.bbox_max_y,
-            min_z=job.bbox_min_z,
-            max_z=job.bbox_max_z,
-            size_x_mm=round(job.bbox_max_x - job.bbox_min_x, 3),
-            size_y_mm=round(job.bbox_max_y - job.bbox_min_y, 3),
-            size_z_mm=round(job.bbox_max_z - job.bbox_min_z, 3),
-        ),
+        bbox=job_bbox,
+        parts=serialized_parts,
+        part_count=part_count,
+        is_multicolor=is_multicolor,
+        used_filaments=used_filaments,
         estimated_grams=job.estimated_grams,
         estimated_minutes=job.estimated_minutes,
         layer_count=job.layer_count,

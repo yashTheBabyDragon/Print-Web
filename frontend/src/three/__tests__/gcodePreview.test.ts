@@ -373,4 +373,64 @@ G1 F7200 X110 Y110 E1.2
     renderer.dispose();
     expect(renderer.group.children.length).toBe(1); // only nozzleGroup remains
   });
+
+  it('tracks T0..T15 tool changes in parseGcode and binds aExtruder + uFilamentColors for multicolor preview', () => {
+    const multiColorGcode = `
+; printable_area = 0x0,200x0,200x200,0x200
+; layer_height = 0.20
+G90
+M83
+T0
+;LAYER_CHANGE
+;Z:0.20
+G0 F6000 X80 Y80 Z0.20
+;TYPE:Outer wall
+G1 F2400 X100 Y80 E1.0
+T1
+G0 F6000 X110 Y80
+;TYPE:Outer wall
+G1 F2400 X130 Y80 E1.0
+T2
+;TYPE:Sparse infill
+G1 F3600 X130 Y100 E1.2
+`;
+
+    const parsed = parseGcode(multiColorGcode, { bedX: 200, bedY: 200 });
+    expect(parsed.featureSegmentCounts.outer_wall).toBe(2);
+    expect(parsed.featureSegmentCounts.sparse_infill).toBe(1);
+    expect(Array.from(parsed.extrusionExtrudersByFeature?.outer_wall ?? [])).toEqual([0, 1]);
+    expect(Array.from(parsed.extrusionExtrudersByFeature?.sparse_infill ?? [])).toEqual([2]);
+
+    const renderer = new GcodePreviewRenderer();
+    const extruderColors = { 0: '#FF0000', 1: '#00FF00', 2: '#0000FF' };
+    renderer.load(parsed, '#FF0000', extruderColors);
+    renderer.setColorMode('filament', '#FF0000', extruderColors);
+
+    const meshes = renderer.group.children.filter(
+      (c): c is THREE.Mesh => c instanceof THREE.Mesh && c.geometry instanceof THREE.InstancedBufferGeometry
+    );
+    expect(meshes.length).toBe(2);
+
+    const outerMesh = meshes.find(
+      (m) => (m.geometry as THREE.InstancedBufferGeometry).instanceCount === 2
+    )!;
+    const geo = outerMesh.geometry as THREE.InstancedBufferGeometry;
+    const extAttr = geo.getAttribute('aExtruder') as THREE.InstancedBufferAttribute;
+    expect(extAttr).toBeDefined();
+    expect(Array.from(extAttr.array)).toEqual([0, 1]);
+
+    const mat = outerMesh.material as THREE.ShaderMaterial;
+    expect(mat.uniforms.uColorMode.value).toBe(1);
+    const palette = mat.uniforms.uFilamentColors.value as THREE.Color[];
+    expect(palette).toHaveLength(16);
+    expect(palette[0].getHexString()).toBe('ff0000');
+    expect(palette[1].getHexString()).toBe('00ff00');
+    expect(palette[2].getHexString()).toBe('0000ff');
+
+    // Backward-compatible call without extruderColors should preserve existing palette or fallback cleanly
+    renderer.setColorMode('filament', '#ABCDEF', {});
+    expect((mat.uniforms.uFilamentColors.value as THREE.Color[])[0].getHexString()).toBe('abcdef');
+
+    renderer.dispose();
+  });
 });

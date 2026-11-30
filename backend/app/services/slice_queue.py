@@ -13,9 +13,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app import database
-from app.models import JobStatus, PrintJob, Printer, PrinterSlot
+from app.models import Filament, JobStatus, PrintJob, PrintJobPart, Printer, PrinterSlot
 from app.services.budget import get_system_settings
-from app.services.slicer import run_slice
+from app.services.slicer import PlatePartSliceSpec, run_slice, run_slice_plate
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +233,20 @@ class SliceQueueManager:
     def _execute_task(self, task: SliceTask) -> None:
         with database.SessionLocal() as db:
             try:
-                job = db.get(PrintJob, task.job_id)
+                job = db.scalar(
+                    select(PrintJob)
+                    .where(PrintJob.id == task.job_id)
+                    .options(
+                        selectinload(PrintJob.parts)
+                        .selectinload(PrintJobPart.slot)
+                        .selectinload(PrinterSlot.filament)
+                        .selectinload(Filament.filament_profile),
+                        selectinload(PrintJob.parts)
+                        .selectinload(PrintJobPart.slot)
+                        .selectinload(PrinterSlot.filament)
+                        .selectinload(Filament.process_override_profile),
+                    )
+                )
                 if job is None:
                     return
                 if job.status not in (
@@ -257,7 +270,10 @@ class SliceQueueManager:
                 slot = db.scalar(
                     select(PrinterSlot)
                     .where(PrinterSlot.id == task.slot_id, PrinterSlot.printer_id == task.printer_id)
-                    .options(selectinload(PrinterSlot.filament))
+                    .options(
+                        selectinload(PrinterSlot.filament).selectinload(Filament.filament_profile),
+                        selectinload(PrinterSlot.filament).selectinload(Filament.process_override_profile),
+                    )
                 )
                 if printer is None or slot is None:
                     job.status = JobStatus.SLICE_FAILED.value
@@ -270,21 +286,65 @@ class SliceQueueManager:
                 job.slice_error = None
                 db.commit()
 
-                result = run_slice(
-                    oriented_stl_path=Path(job.oriented_stl_path),
-                    output_gcode_path=Path(task.gcode_path),
-                    printer=printer,
-                    slot=slot,
-                    sys_settings=sys_settings,
-                    pos_x_mm=task.pos_x_mm,
-                    pos_y_mm=task.pos_y_mm,
-                    quat_x=task.quat_x,
-                    quat_y=task.quat_y,
-                    quat_z=task.quat_z,
-                    quat_w=task.quat_w,
-                    scale=task.scale,
-                    supports_enabled=task.supports_enabled,
-                )
+                job_parts = sorted(list(job.parts or []), key=lambda p: (p.sort_order, p.id))
+                if len(job_parts) <= 1:
+                    single_part = job_parts[0] if job_parts else None
+                    stl_path = Path(single_part.oriented_stl_path if single_part else job.oriented_stl_path)
+                    target_slot = (
+                        single_part.slot
+                        if single_part and single_part.slot and single_part.slot.printer_id == printer.id
+                        else slot
+                    )
+                    px = single_part.pos_x_mm if single_part else task.pos_x_mm
+                    py = single_part.pos_y_mm if single_part else task.pos_y_mm
+                    qx = single_part.quat_x if single_part else task.quat_x
+                    qy = single_part.quat_y if single_part else task.quat_y
+                    qz = single_part.quat_z if single_part else task.quat_z
+                    qw = single_part.quat_w if single_part else task.quat_w
+                    sc = single_part.scale if single_part else task.scale
+
+                    result = run_slice(
+                        oriented_stl_path=stl_path,
+                        output_gcode_path=Path(task.gcode_path),
+                        printer=printer,
+                        slot=target_slot,
+                        sys_settings=sys_settings,
+                        pos_x_mm=px,
+                        pos_y_mm=py,
+                        quat_x=qx,
+                        quat_y=qy,
+                        quat_z=qz,
+                        quat_w=qw,
+                        scale=sc,
+                        supports_enabled=task.supports_enabled,
+                    )
+                else:
+                    specs: list[PlatePartSliceSpec] = []
+                    for part in job_parts:
+                        part_slot = part.slot
+                        if part_slot is None or part_slot.printer_id != printer.id:
+                            part_slot = slot
+                        specs.append(
+                            PlatePartSliceSpec(
+                                oriented_stl_path=Path(part.oriented_stl_path),
+                                slot=part_slot,
+                                pos_x_mm=part.pos_x_mm,
+                                pos_y_mm=part.pos_y_mm,
+                                quat_x=part.quat_x,
+                                quat_y=part.quat_y,
+                                quat_z=part.quat_z,
+                                quat_w=part.quat_w,
+                                scale=part.scale,
+                                name=part.name,
+                            )
+                        )
+                    result = run_slice_plate(
+                        parts=specs,
+                        output_gcode_path=Path(task.gcode_path),
+                        printer=printer,
+                        sys_settings=sys_settings,
+                        supports_enabled=task.supports_enabled,
+                    )
 
                 job.printer_id = printer.id
                 job.slot_id = slot.id

@@ -66,6 +66,36 @@ class SliceResult:
     command_preview: str
 
 
+@dataclass(frozen=True)
+class PlatePartSliceSpec:
+    """Single part specification for multi-part / multicolor plate slicing."""
+
+    oriented_stl_path: Path
+    slot: PrinterSlot
+    pos_x_mm: float = 0.0
+    pos_y_mm: float = 0.0
+    quat_x: float = 0.0
+    quat_y: float = 0.0
+    quat_z: float = 0.0
+    quat_w: float = 1.0
+    scale: float = 1.0
+    name: str = "part"
+
+
+def _merge_bounds(bounds_list: list[BoundsResult]) -> BoundsResult:
+    """Compute union bounding box across one or more BoundsResult instances."""
+    if not bounds_list:
+        return BoundsResult(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    return BoundsResult(
+        min_x=min(b.min_x for b in bounds_list),
+        max_x=max(b.max_x for b in bounds_list),
+        min_y=min(b.min_y for b in bounds_list),
+        max_y=max(b.max_y for b in bounds_list),
+        min_z=min(b.min_z for b in bounds_list),
+        max_z=max(b.max_z for b in bounds_list),
+    )
+
+
 def _load_mesh(stl_path: Path) -> trimesh.Trimesh:
     """Load an STL file as a single Trimesh instance, validating non-empty geometry."""
     try:
@@ -887,6 +917,298 @@ class MockTrimeshSlicer:
             command_preview=command_preview,
         )
 
+    def slice_plate(
+        self,
+        parts: list[PlatePartSliceSpec],
+        output_gcode_path: Path,
+        printer: Printer,
+        supports_enabled: bool = True,
+        command_preview: str = "",
+    ) -> SliceResult:
+        """Transform and validate all parts on the plate, emit multi-extruder mock G-code + prime tower."""
+        if not parts:
+            raise SlicerError("At least one part is required for slicing")
+
+        if len(parts) == 1:
+            p = parts[0]
+            density = float(p.slot.filament.density_g_cm3) if p.slot.filament else 1.24
+            return self.slice_mesh(
+                oriented_stl_path=p.oriented_stl_path,
+                output_gcode_path=output_gcode_path,
+                printer=printer,
+                slot=p.slot,
+                density_g_cm3=density,
+                pos_x_mm=p.pos_x_mm,
+                pos_y_mm=p.pos_y_mm,
+                quat_x=p.quat_x,
+                quat_y=p.quat_y,
+                quat_z=p.quat_z,
+                quat_w=p.quat_w,
+                scale=p.scale,
+                command_preview=command_preview,
+                supports_enabled=supports_enabled,
+            )
+
+        transformed_parts: list[tuple[trimesh.Trimesh, BoundsResult, PrinterSlot]] = []
+        bounds_list: list[BoundsResult] = []
+        total_part_grams = 0.0
+
+        for part in parts:
+            transformed, part_bounds = self.apply_transform(
+                oriented_stl_path=part.oriented_stl_path,
+                pos_x_mm=part.pos_x_mm,
+                pos_y_mm=part.pos_y_mm,
+                quat_x=part.quat_x,
+                quat_y=part.quat_y,
+                quat_z=part.quat_z,
+                quat_w=part.quat_w,
+                scale=part.scale,
+            )
+            _validate_bed_bounds(part_bounds, printer)
+            transformed_parts.append((transformed, part_bounds, part.slot))
+            bounds_list.append(part_bounds)
+
+            density = float(part.slot.filament.density_g_cm3) if part.slot.filament else 1.24
+            volume_cm3 = self._estimate_volume_cm3(transformed)
+            surface_cm2 = max(0.5, float(transformed.area) / 100.0)
+            shell_cm3 = min(volume_cm3, surface_cm2 * 0.12)
+            interior_cm3 = max(0.0, volume_cm3 - shell_cm3)
+            infill_cm3 = interior_cm3 * 0.20
+            support_cm3 = volume_cm3 * 0.06 if supports_enabled else 0.0
+            effective_cm3 = shell_cm3 + infill_cm3 + support_cm3
+            total_part_grams += max(0.5, effective_cm3 * density)
+
+        union_bounds = _merge_bounds(bounds_list)
+        distinct_slot_indices = sorted({slot.slot_index for _, _, slot in transformed_parts})
+        is_multicolor = len(distinct_slot_indices) >= 2
+        purge_grams = 2.0 * (len(distinct_slot_indices) - 1) if is_multicolor else 0.0
+        estimated_grams = round(max(0.5, total_part_grams + purge_grams), 2)
+
+        layer_height_mm = 0.20
+        layer_count = max(1, int(math.ceil(max(0.2, union_bounds.size_z_mm) / layer_height_mm)))
+        estimated_minutes = max(
+            5,
+            int(
+                round(
+                    estimated_grams * 2.2
+                    + layer_count * 0.08
+                    + (4 * (len(distinct_slot_indices) - 1) if is_multicolor else 0)
+                )
+            ),
+        )
+
+        if layer_count <= 360:
+            sample_indices = list(range(layer_count))
+        else:
+            sample_indices = sorted(set(int(x) for x in np.linspace(0, layer_count - 1, 300)))
+
+        z_heights = [
+            min(union_bounds.max_z - 0.02, max(0.02, (idx + 0.5) * layer_height_mm))
+            for idx in sample_indices
+        ]
+        z_prints = [round((idx + 1) * layer_height_mm, 3) for idx in sample_indices]
+
+        # Pre-slice each part mesh at its active Z layers
+        per_part_slices: list[dict[int, Any]] = []
+        for mesh, p_bounds, _ in transformed_parts:
+            active_s_indices = [
+                s_idx
+                for s_idx, zv in enumerate(z_heights)
+                if p_bounds.min_z + 0.005 <= zv <= p_bounds.max_z - 0.005
+            ]
+            part_map: dict[int, Any] = {}
+            if active_s_indices:
+                sub_zs = [z_heights[s_idx] for s_idx in active_s_indices]
+                try:
+                    raw_lines, _, _ = trimesh.intersections.mesh_multiplane(
+                        mesh,
+                        [0.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        sub_zs,
+                    )
+                    for s_idx, segs in zip(active_s_indices, raw_lines):
+                        part_map[s_idx] = segs
+                except Exception as exc:
+                    logger.warning("MockTrimeshSlicer plate mesh_multiplane failed: %s", exc)
+            per_part_slices.append(part_map)
+
+        half_bed_x = float(printer.bed_x_mm) * 0.5 - 1.0
+        half_bed_y = float(printer.bed_y_mm) * 0.5 - 1.0
+
+        def _clamp_xy(x: float, y: float) -> tuple[float, float]:
+            return (
+                max(-half_bed_x, min(half_bed_x, x)),
+                max(-half_bed_y, min(half_bed_y, y)),
+            )
+
+        out: list[str] = []
+        cur_x = 0.0
+        cur_y = 0.0
+        last_feature = ""
+        current_tool = max(0, transformed_parts[0][2].slot_index - 1)
+
+        def set_feature(name: str) -> None:
+            nonlocal last_feature
+            if last_feature != name:
+                out.append(f";TYPE:{name}")
+                last_feature = name
+
+        def emit_polyline(pts: list[tuple[float, float]]) -> None:
+            nonlocal cur_x, cur_y
+            if len(pts) < 2:
+                return
+            sx, sy = _clamp_xy(pts[0][0], pts[0][1])
+            if math.hypot(sx - cur_x, sy - cur_y) > 0.05:
+                out.append(f"G0 F6000 X{sx:.3f} Y{sy:.3f}")
+                cur_x, cur_y = sx, sy
+            for px_raw, py_raw in pts[1:]:
+                px, py = _clamp_xy(px_raw, py_raw)
+                dist = math.hypot(px - cur_x, py - cur_y)
+                if dist < 0.02:
+                    continue
+                de = dist * 0.033
+                out.append(f"G1 F1800 X{px:.3f} Y{py:.3f} E{de:.4f}")
+                cur_x, cur_y = px, py
+
+        # Prime tower corner position when multicolor
+        pt_x = max(-half_bed_x + 10.0, min(half_bed_x - 10.0, half_bed_x - 12.0))
+        pt_y = max(-half_bed_y + 10.0, min(half_bed_y - 10.0, half_bed_y - 12.0))
+        total_sampled = len(z_heights)
+
+        for s_idx in range(total_sampled):
+            z_print = z_prints[s_idx]
+            out.append(";LAYER_CHANGE")
+            out.append(f";Z:{z_print:.3f}")
+            out.append(f"G0 Z{z_print:.3f} F600")
+            last_feature = ""
+
+            if s_idx == 0:
+                skirt_pad = 4.0
+                sx0 = max(-half_bed_x, union_bounds.min_x - skirt_pad)
+                sx1 = min(half_bed_x, union_bounds.max_x + skirt_pad)
+                sy0 = max(-half_bed_y, union_bounds.min_y - skirt_pad)
+                sy1 = min(half_bed_y, union_bounds.max_y + skirt_pad)
+                if sx1 - sx0 > 1.0 and sy1 - sy0 > 1.0:
+                    set_feature("Skirt")
+                    emit_polyline([(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1), (sx0, sy0)])
+
+            if is_multicolor:
+                set_feature("Prime tower")
+                emit_polyline(
+                    [
+                        (pt_x - 8.0, pt_y - 8.0),
+                        (pt_x + 8.0, pt_y - 8.0),
+                        (pt_x + 8.0, pt_y + 8.0),
+                        (pt_x - 8.0, pt_y + 8.0),
+                        (pt_x - 8.0, pt_y - 8.0),
+                    ]
+                )
+
+            # Group parts by slot_index so toolchanges stay clean per layer
+            part_order = sorted(
+                range(len(transformed_parts)),
+                key=lambda idx: (transformed_parts[idx][2].slot_index, idx),
+            )
+            for p_idx in part_order:
+                segs = per_part_slices[p_idx].get(s_idx)
+                if segs is None or len(segs) == 0:
+                    continue
+                target_tool = max(0, transformed_parts[p_idx][2].slot_index - 1)
+                if target_tool != current_tool:
+                    out.append(f"T{target_tool}")
+                    current_tool = target_tool
+                    last_feature = ""
+
+                segs_arr = np.asarray(segs, dtype=float)
+                chains = _chain_2d_segments(segs_arr)
+                if not chains:
+                    continue
+
+                set_feature("Outer wall")
+                inner_loops: list[list[tuple[float, float]]] = []
+                for poly, is_closed in chains:
+                    emit_polyline(poly)
+                    if is_closed:
+                        inset = _inset_closed_loop(poly, 0.42)
+                        if inset:
+                            inner_loops.append(inset)
+
+                if inner_loops:
+                    set_feature("Inner wall")
+                    for loop in inner_loops:
+                        emit_polyline(loop)
+
+                is_bottom = s_idx < 3
+                is_top = s_idx >= max(3, total_sampled - 3)
+                angle = math.radians(45.0 if s_idx % 2 == 0 else -45.0)
+                if is_bottom:
+                    hatches = _scanline_infill(segs_arr, angle, 1.2)
+                    if hatches:
+                        set_feature("Bottom surface")
+                        for a, b in hatches:
+                            emit_polyline([a, b])
+                elif is_top:
+                    hatches = _scanline_infill(segs_arr, angle, 1.2)
+                    if hatches:
+                        set_feature("Top surface")
+                        for a, b in hatches:
+                            emit_polyline([a, b])
+                else:
+                    hatches = _scanline_infill(segs_arr, angle, 3.5)
+                    if hatches:
+                        set_feature("Sparse infill")
+                        for a, b in hatches:
+                            emit_polyline([a, b])
+
+        support_header = (
+            "; supports_enabled = 1\n"
+            "; support_type = tree(auto)\n"
+            "; support_style = organic\n"
+            "; support_on_build_plate_only = 1\n"
+            if supports_enabled
+            else "; supports_enabled = 0\n"
+        )
+        toolpath_gcode = "\n".join(out) + ("\n" if out else "")
+        first_slot = transformed_parts[0][2]
+        slots_summary = ", ".join(str(idx) for idx in distinct_slot_indices)
+
+        output_gcode_path.parent.mkdir(parents=True, exist_ok=True)
+        gcode_content = (
+            f"; generated by Print-Web MockTrimeshSlicer\n"
+            f"; printer = {printer.display_name} ({printer.fdm_monster_id})\n"
+            f"; extruder_slot = {first_slot.slot_index} ({first_slot.label})\n"
+            f"; extruder_slots = {slots_summary}\n"
+            f"; part_count = {len(parts)}\n"
+            f"; filament used [g] = {estimated_grams:.2f}\n"
+            f"; estimated printing time (normal mode) = {estimated_minutes}m 0s\n"
+            f"; total layers count = {layer_count}\n"
+            f"; layer_height = {layer_height_mm:.2f}\n"
+            f"; printweb_coord_origin = center\n"
+            f"{support_header}"
+            f"; enable_prime_tower = {1 if is_multicolor else 0}\n"
+            f"; command_preview = {command_preview}\n"
+            f"G90\n"
+            f"M83\n"
+            f"T{max(0, first_slot.slot_index - 1)}\n"
+            f"G28\n"
+            f"{toolpath_gcode}"
+            f"M104 S0\n"
+            f"M140 S0\n"
+            f"M84\n"
+        )
+        output_gcode_path.write_text(gcode_content, encoding="utf-8")
+
+        return SliceResult(
+            estimated_grams=estimated_grams,
+            estimated_minutes=estimated_minutes,
+            layer_count=layer_count,
+            supports_enabled=supports_enabled,
+            gcode_path=output_gcode_path,
+            gcode_filename=output_gcode_path.name,
+            bounds=union_bounds,
+            command_preview=command_preview,
+        )
+
 
 def _index_vendor_presets(search_dirs: list[Path]) -> dict[str, dict[str, Any]]:
     """Index OrcaSlicer preset JSONs by preset name across .opc archives, directories, and .zip files."""
@@ -1233,6 +1555,32 @@ def probe_orcaslicer(cli_path: Optional[str] = None) -> tuple[bool, Optional[str
     return True, version, detail
 
 
+_ORCA_PER_EXTRUDER_DEFAULTS: dict[str, str] = {
+    "nozzle_diameter": "0.4",
+    "extruder_colour": "#FFFFFF",
+    "extruder_offset": "0x0",
+    "retraction_length": "0.8",
+    "retract_before_wipe": "70%",
+}
+
+_ORCA_EXTRA_PER_EXTRUDER_LIST_FIELDS: tuple[str, ...] = (
+    "retraction_speed",
+    "deretraction_speed",
+    "retract_when_changing_layer",
+    "retract_length_toolchange",
+    "retract_restart_extra",
+    "retract_restart_extra_toolchange",
+    "retraction_minimum_travel",
+    "wipe",
+    "wipe_distance",
+    "z_hop",
+    "z_hop_types",
+    "min_layer_height",
+    "max_layer_height",
+    "filament_diameter",
+)
+
+
 class OrcaSlicerCliAdapter:
     """Production OrcaSlicer CLI adapter for Windows and Linux/Docker deployments."""
 
@@ -1261,7 +1609,9 @@ class OrcaSlicerCliAdapter:
         output_dir: Path,
         machine_profile: Optional[OrcaProfile],
         process_profile: Optional[OrcaProfile],
-        filament_profile: Optional[OrcaProfile],
+        filament_profile: Optional[OrcaProfile] = None,
+        *,
+        filament_profiles: Optional[list[OrcaProfile]] = None,
     ) -> list[str]:
         cmd = [self.cli_path, "--allow-newer-file", "--orient", "0", "--arrange", "0"]
         settings_files = [
@@ -1269,7 +1619,11 @@ class OrcaSlicerCliAdapter:
         ]
         if settings_files:
             cmd.extend(["--load-settings", ";".join(settings_files)])
-        if filament_profile is not None and filament_profile.file_path:
+        if filament_profiles:
+            filament_files = [p.file_path for p in filament_profiles if p is not None and p.file_path]
+            if filament_files:
+                cmd.extend(["--load-filaments", ";".join(filament_files)])
+        elif filament_profile is not None and filament_profile.file_path:
             cmd.extend(["--load-filaments", filament_profile.file_path])
         cmd.extend(["--outputdir", str(output_dir), "--slice", "0", str(input_3mf)])
         return cmd
@@ -1281,6 +1635,9 @@ class OrcaSlicerCliAdapter:
         filament_profile: Optional[OrcaProfile],
         slot_index: int,
         supports_enabled: bool = True,
+        *,
+        is_multicolor: bool = False,
+        filament_profiles: Optional[list[OrcaProfile]] = None,
     ) -> str:
         cmd = self.build_slice_command(
             input_3mf=Path(f"job_slot_{slot_index}.3mf"),
@@ -1288,15 +1645,19 @@ class OrcaSlicerCliAdapter:
             machine_profile=machine_profile,
             process_profile=process_profile,
             filament_profile=filament_profile,
+            filament_profiles=filament_profiles,
         )
         support_tag = "supports=tree(organic,buildplate)" if supports_enabled else "supports=off"
-        return " ".join(cmd) + f" [extruder={slot_index}, enable_prime_tower=0, {support_tag}]"
+        prime_tag = "enable_prime_tower=1" if is_multicolor else "enable_prime_tower=0"
+        return " ".join(cmd) + f" [extruder={slot_index}, {prime_tag}, {support_tag}]"
 
     def _prepare_runtime_profile(
         self,
         profile: Optional[OrcaProfile],
         out_json_path: Path,
         expected_kind: str,
+        *,
+        min_extruders: int = 1,
     ) -> tuple[Optional[OrcaProfile], dict[str, Any]]:
         """Load, resolve 'inherits' chains, normalize, and write a CLI-safe JSON profile."""
         if profile is None or not profile.file_path:
@@ -1317,6 +1678,21 @@ class OrcaSlicerCliAdapter:
             data.pop("compatible_printers", None)
             data.pop("compatible_printers_condition", None)
 
+        if expected_kind == "machine" and min_extruders > 1:
+            for key, default_val in _ORCA_PER_EXTRUDER_DEFAULTS.items():
+                existing = data.get(key)
+                if isinstance(existing, list) and len(existing) > 0:
+                    if len(existing) < min_extruders:
+                        data[key] = list(existing) + [existing[-1]] * (min_extruders - len(existing))
+                elif isinstance(existing, str) and existing.strip():
+                    data[key] = [existing.strip()] * min_extruders
+                else:
+                    data[key] = [default_val] * min_extruders
+            for key in _ORCA_EXTRA_PER_EXTRUDER_LIST_FIELDS:
+                existing = data.get(key)
+                if isinstance(existing, list) and 0 < len(existing) < min_extruders:
+                    data[key] = list(existing) + [existing[-1]] * (min_extruders - len(existing))
+
         out_json_path.parent.mkdir(parents=True, exist_ok=True)
         out_json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         return (
@@ -1329,11 +1705,103 @@ class OrcaSlicerCliAdapter:
             data,
         )
 
+    def _get_printable_area_bounds(
+        self,
+        printer: Printer,
+        machine_data: Optional[dict[str, Any]] = None,
+    ) -> tuple[float, float, float, float]:
+        """Return (min_x, max_x, min_y, max_y) of the printable bed in OrcaSlicer coordinates."""
+        area = machine_data.get("printable_area") if machine_data else None
+        pts: list[tuple[float, float]] = []
+        if isinstance(area, str):
+            area = [part.strip() for part in area.split(",") if part.strip()]
+        if isinstance(area, list):
+            for entry in area:
+                if isinstance(entry, str) and "x" in entry.lower():
+                    try:
+                        xs, ys = entry.lower().split("x", 1)
+                        pts.append((float(xs.strip()), float(ys.strip())))
+                    except ValueError:
+                        continue
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            return (min(xs), max(xs), min(ys), max(ys))
+        return (0.0, float(printer.bed_x_mm), 0.0, float(printer.bed_y_mm))
+
+    def _get_printable_area_center(
+        self,
+        printer: Printer,
+        machine_data: Optional[dict[str, Any]] = None,
+    ) -> tuple[float, float]:
+        """Determine the bed center coordinate expected by OrcaSlicer from printable_area."""
+        min_x, max_x, min_y, max_y = self._get_printable_area_bounds(printer, machine_data)
+        return (0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
+
+    def _compute_safe_prime_tower_xy(
+        self,
+        printer: Printer,
+        machine_data: Optional[dict[str, Any]],
+        part_bounds: list[BoundsResult],
+        tower_width: float = 35.0,
+    ) -> tuple[float, float]:
+        """Find a collision-free prime tower (bottom-left) inside OrcaSlicer printable_area."""
+        bed_min_x, bed_max_x, bed_min_y, bed_max_y = self._get_printable_area_bounds(printer, machine_data)
+        cx = 0.5 * (bed_min_x + bed_max_x)
+        cy = 0.5 * (bed_min_y + bed_max_y)
+        # OrcaSlicer's prime tower brim extends ~3.2mm below/left of (wipe_tower_x, wipe_tower_y)
+        # and the tower + rib + brim extends ~42-55mm right/up depending on filament count.
+        margin = 10.0
+        tw = max(48.0, float(tower_width) + 15.0)
+        td = max(55.0, float(tower_width) + 20.0)
+        clearance = 4.0
+
+        min_wx = bed_min_x + margin
+        max_wx = max(min_wx, bed_max_x - margin - tw)
+        min_wy = bed_min_y + margin
+        max_wy = max(min_wy, bed_max_y - margin - td)
+
+        part_rects = [
+            (b.min_x + cx - clearance, b.max_x + cx + clearance, b.min_y + cy - clearance, b.max_y + cy + clearance)
+            for b in part_bounds
+        ]
+
+        def _overlaps_any(wx: float, wy: float) -> bool:
+            wx1, wy1 = wx + tw, wy + td
+            for rx0, rx1, ry0, ry1 in part_rects:
+                if wx < rx1 and wx1 > rx0 and wy < ry1 and wy1 > ry0:
+                    return True
+            return False
+
+        candidates: list[tuple[float, float]] = [
+            (min_wx, min_wy),
+            (max_wx, min_wy),
+            (min_wx, max_wy),
+            (max_wx, max_wy),
+        ]
+        # Grid search fallback if corners are occupied
+        y = min_wy
+        while y <= max_wy + 1e-3:
+            x = min_wx
+            while x <= max_wx + 1e-3:
+                candidates.append((min(x, max_wx), min(y, max_wy)))
+                x += 15.0
+            y += 15.0
+
+        for wx, wy in candidates:
+            if not _overlaps_any(wx, wy):
+                return (round(wx, 1), round(wy, 1))
+
+        return (round(min_wx, 1), round(min_wy, 1))
+
     def _build_process_override_profile(
         self,
         process_profile: Optional[OrcaProfile],
         out_json_path: Path,
         supports_enabled: bool,
+        *,
+        is_multicolor: bool = False,
+        wipe_tower_xy: Optional[tuple[float, float]] = None,
     ) -> OrcaProfile:
         """Create a temporary Orca process JSON merging organic tree (buildplate-only) support flags."""
         data: dict[str, Any] = {}
@@ -1350,7 +1818,15 @@ class OrcaSlicerCliAdapter:
         data = resolve_and_flatten_profile(data, kind="process", cli_path=self.cli_path)
         data.pop("compatible_printers", None)
         data.pop("compatible_printers_condition", None)
-        data.setdefault("enable_prime_tower", "0")
+        if is_multicolor:
+            data["enable_prime_tower"] = "1"
+            data.setdefault("prime_tower_width", "35")
+            data.setdefault("prime_volume", "45")
+            if wipe_tower_xy is not None:
+                data["wipe_tower_x"] = [f"{wipe_tower_xy[0]:.1f}"]
+                data["wipe_tower_y"] = [f"{wipe_tower_xy[1]:.1f}"]
+        else:
+            data["enable_prime_tower"] = "0"
 
         if supports_enabled:
             data["enable_support"] = "1"
@@ -1381,43 +1857,18 @@ class OrcaSlicerCliAdapter:
             file_path=str(out_json_path),
         )
 
-    def _get_printable_area_center(
-        self,
-        printer: Printer,
-        machine_data: Optional[dict[str, Any]] = None,
-    ) -> tuple[float, float]:
-        """Determine the bed center coordinate expected by OrcaSlicer from printable_area."""
-        area = machine_data.get("printable_area") if machine_data else None
-        pts: list[tuple[float, float]] = []
-        if isinstance(area, str):
-            area = [part.strip() for part in area.split(",") if part.strip()]
-        if isinstance(area, list):
-            for entry in area:
-                if isinstance(entry, str) and "x" in entry.lower():
-                    try:
-                        xs, ys = entry.lower().split("x", 1)
-                        pts.append((float(xs.strip()), float(ys.strip())))
-                    except ValueError:
-                        continue
-        if pts:
-            xs = [p[0] for p in pts]
-            ys = [p[1] for p in pts]
-            return (0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)))
-        return (0.5 * float(printer.bed_x_mm), 0.5 * float(printer.bed_y_mm))
 
-    def _package_single_color_3mf(
+    def _package_plate_3mf(
         self,
-        transformed_stl: Path,
+        part_meshes: list[tuple[trimesh.Trimesh, int]],
         out_3mf: Path,
-        slot_index: int,
+        *,
+        is_multicolor: bool = False,
         bed_offset_xy: tuple[float, float] = (0.0, 0.0),
     ) -> None:
-        """Create a valid 3MF archive assigning the single-color MMU extruder index with prime tower disabled."""
-        mesh = _load_mesh(transformed_stl)
+        """Create a valid 3MF archive with 1..N objects and per-object MMU extruder metadata."""
         off_x, off_y = float(bed_offset_xy[0]), float(bed_offset_xy[1])
-        if abs(off_x) > 1e-6 or abs(off_y) > 1e-6:
-            mesh = mesh.copy()
-            mesh.apply_translation([off_x, off_y, 0.0])
+        prime_flag = "1" if is_multicolor else "0"
 
         content_types = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -1434,46 +1885,65 @@ class OrcaSlicerCliAdapter:
             'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
             '</Relationships>\n'
         )
-        verts_xml = "\n".join(
-            f'          <vertex x="{v[0]:.6f}" y="{v[1]:.6f}" z="{v[2]:.6f}"/>'
-            for v in mesh.vertices
-        )
-        tris_xml = "\n".join(
-            f'          <triangle v1="{int(f[0])}" v2="{int(f[1])}" v3="{int(f[2])}"/>'
-            for f in mesh.faces
-        )
+
+        objects_xml: list[str] = []
+        build_items_xml: list[str] = []
+        settings_objects_xml: list[str] = []
+
+        for obj_id, (raw_mesh, slot_index) in enumerate(part_meshes, start=1):
+            mesh = raw_mesh
+            if abs(off_x) > 1e-6 or abs(off_y) > 1e-6:
+                mesh = raw_mesh.copy()
+                mesh.apply_translation([off_x, off_y, 0.0])
+
+            verts_xml = "\n".join(
+                f'          <vertex x="{v[0]:.6f}" y="{v[1]:.6f}" z="{v[2]:.6f}"/>'
+                for v in mesh.vertices
+            )
+            tris_xml = "\n".join(
+                f'          <triangle v1="{int(f[0])}" v2="{int(f[1])}" v3="{int(f[2])}"/>'
+                for f in mesh.faces
+            )
+            objects_xml.append(
+                f'    <object id="{obj_id}" type="model">\n'
+                '      <mesh>\n'
+                '        <vertices>\n'
+                f'{verts_xml}\n'
+                '        </vertices>\n'
+                '        <triangles>\n'
+                f'{tris_xml}\n'
+                '        </triangles>\n'
+                '      </mesh>\n'
+                '    </object>'
+            )
+            build_items_xml.append(f'    <item objectid="{obj_id}" printable="1"/>')
+            settings_objects_xml.append(
+                f'  <object id="{obj_id}">\n'
+                f'    <metadata key="extruder" value="{slot_index}"/>\n'
+                f'    <metadata key="enable_prime_tower" value="{prime_flag}"/>\n'
+                f'    <part id="1" subtype="normal_part">\n'
+                f'      <metadata key="extruder" value="{slot_index}"/>\n'
+                f'    </part>\n'
+                f'  </object>'
+            )
+
         model_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<model unit="millimeter" xml:lang="en-US" '
             'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
             '  <resources>\n'
-            '    <object id="1" type="model">\n'
-            '      <mesh>\n'
-            '        <vertices>\n'
-            f'{verts_xml}\n'
-            '        </vertices>\n'
-            '        <triangles>\n'
-            f'{tris_xml}\n'
-            '        </triangles>\n'
-            '      </mesh>\n'
-            '    </object>\n'
-            '  </resources>\n'
+            + "\n".join(objects_xml)
+            + '\n  </resources>\n'
             '  <build>\n'
-            '    <item objectid="1" printable="1"/>\n'
-            '  </build>\n'
+            + "\n".join(build_items_xml)
+            + '\n  </build>\n'
             '</model>\n'
         )
         model_settings = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<config>\n'
-            '  <object id="1">\n'
-            f'    <metadata key="extruder" value="{slot_index}"/>\n'
-            '    <metadata key="enable_prime_tower" value="0"/>\n'
-            '    <part id="1" subtype="normal_part">\n'
-            f'      <metadata key="extruder" value="{slot_index}"/>\n'
-            '    </part>\n'
-            '  </object>\n'
-            '</config>\n'
+            + "\n".join(settings_objects_xml)
+            + '\n</config>\n'
         )
 
         out_3mf.parent.mkdir(parents=True, exist_ok=True)
@@ -1482,6 +1952,22 @@ class OrcaSlicerCliAdapter:
             zout.writestr("_rels/.rels", rels)
             zout.writestr("3D/3dmodel.model", model_xml)
             zout.writestr("Metadata/model_settings.config", model_settings)
+
+    def _package_single_color_3mf(
+        self,
+        transformed_stl: Path,
+        out_3mf: Path,
+        slot_index: int,
+        bed_offset_xy: tuple[float, float] = (0.0, 0.0),
+    ) -> None:
+        """Create a valid 3MF archive assigning the single-color MMU extruder index with prime tower disabled."""
+        mesh = _load_mesh(transformed_stl)
+        self._package_plate_3mf(
+            [(mesh, slot_index)],
+            out_3mf,
+            is_multicolor=False,
+            bed_offset_xy=bed_offset_xy,
+        )
 
     def _extract_gcode_from_output_dir(self, out_dir: Path) -> bytes:
         """Extract produced G-code bytes from either *.gcode or *.gcode.3mf output."""
@@ -1658,6 +2144,171 @@ class OrcaSlicerCliAdapter:
             command_preview=preview,
         )
 
+    def slice_plate(
+        self,
+        parts: list[PlatePartSliceSpec],
+        output_gcode_path: Path,
+        printer: Printer,
+        supports_enabled: bool = True,
+    ) -> SliceResult:
+        """Transform and validate all parts, package multi-object .3mf, and invoke OrcaSlicer CLI."""
+        if not parts:
+            raise SlicerError("At least one part is required for slicing")
+
+        if len(parts) == 1:
+            p = parts[0]
+            machine_p, process_p, filament_p = resolve_profiles_for_slot(printer, p.slot)
+            return self.slice_mesh(
+                oriented_stl_path=p.oriented_stl_path,
+                output_gcode_path=output_gcode_path,
+                printer=printer,
+                slot=p.slot,
+                machine_profile=machine_p,
+                process_profile=process_p,
+                filament_profile=filament_p,
+                pos_x_mm=p.pos_x_mm,
+                pos_y_mm=p.pos_y_mm,
+                quat_x=p.quat_x,
+                quat_y=p.quat_y,
+                quat_z=p.quat_z,
+                quat_w=p.quat_w,
+                scale=p.scale,
+                supports_enabled=supports_enabled,
+            )
+
+        transformed_items: list[tuple[trimesh.Trimesh, int]] = []
+        bounds_list: list[BoundsResult] = []
+        for part in parts:
+            transformed, part_bounds = self._geom_helper.apply_transform(
+                oriented_stl_path=part.oriented_stl_path,
+                pos_x_mm=part.pos_x_mm,
+                pos_y_mm=part.pos_y_mm,
+                quat_x=part.quat_x,
+                quat_y=part.quat_y,
+                quat_z=part.quat_z,
+                quat_w=part.quat_w,
+                scale=part.scale,
+            )
+            _validate_bed_bounds(part_bounds, printer)
+            transformed_items.append((transformed, part.slot.slot_index))
+            bounds_list.append(part_bounds)
+
+        union_bounds = _merge_bounds(bounds_list)
+        distinct_slot_indices = sorted({p.slot.slot_index for p in parts})
+        is_multicolor = len(distinct_slot_indices) >= 2
+        max_slot_index = max((p.slot.slot_index for p in parts), default=1)
+
+        primary_slot = parts[0].slot
+        machine_profile, process_profile, primary_filament_profile = resolve_profiles_for_slot(printer, primary_slot)
+        if process_profile is None:
+            for p in parts:
+                _, cand_proc, _ = resolve_profiles_for_slot(printer, p.slot)
+                if cand_proc is not None:
+                    process_profile = cand_proc
+                    break
+
+        slot_filament_profiles: dict[int, OrcaProfile] = {}
+        for p in parts:
+            _, _, fp = resolve_profiles_for_slot(printer, p.slot)
+            if fp is not None and p.slot.slot_index not in slot_filament_profiles:
+                slot_filament_profiles[p.slot.slot_index] = fp
+        fallback_filament = primary_filament_profile or next(iter(slot_filament_profiles.values()), None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            input_3mf = tmp_path / "plate.3mf"
+            out_dir = tmp_path / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            effective_machine, machine_data = self._prepare_runtime_profile(
+                machine_profile,
+                tmp_path / "machine_effective.json",
+                expected_kind="machine",
+                min_extruders=max_slot_index if is_multicolor else 1,
+            )
+            wipe_tower_xy = (
+                self._compute_safe_prime_tower_xy(printer, machine_data, bounds_list)
+                if is_multicolor
+                else None
+            )
+            effective_process = self._build_process_override_profile(
+                process_profile,
+                tmp_path / "process_override.json",
+                supports_enabled=supports_enabled,
+                is_multicolor=is_multicolor,
+                wipe_tower_xy=wipe_tower_xy,
+            )
+
+            effective_filaments: list[OrcaProfile] = []
+            if is_multicolor:
+                for idx in range(1, max_slot_index + 1):
+                    src_fil = slot_filament_profiles.get(idx) or fallback_filament
+                    if src_fil is not None:
+                        eff_fil, _ = self._prepare_runtime_profile(
+                            src_fil,
+                            tmp_path / f"filament_effective_{idx}.json",
+                            expected_kind="filament",
+                        )
+                        if eff_fil is not None:
+                            effective_filaments.append(eff_fil)
+            else:
+                eff_fil, _ = self._prepare_runtime_profile(
+                    fallback_filament,
+                    tmp_path / "filament_effective.json",
+                    expected_kind="filament",
+                )
+                if eff_fil is not None:
+                    effective_filaments.append(eff_fil)
+
+            bed_center = self._get_printable_area_center(printer, machine_data)
+            self._package_plate_3mf(
+                transformed_items,
+                input_3mf,
+                is_multicolor=is_multicolor,
+                bed_offset_xy=bed_center,
+            )
+            cmd = self.build_slice_command(
+                input_3mf,
+                out_dir,
+                effective_machine,
+                effective_process,
+                filament_profiles=effective_filaments or None,
+            )
+            preview = self.format_command_preview(
+                machine_profile,
+                process_profile,
+                primary_filament_profile,
+                primary_slot.slot_index,
+                supports_enabled=supports_enabled,
+                is_multicolor=is_multicolor,
+                filament_profiles=effective_filaments or None,
+            )
+
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
+            except FileNotFoundError as exc:
+                raise SlicerError(f"OrcaSlicer binary not found at '{self.cli_path}'") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise SlicerError(f"OrcaSlicer slice timed out after {exc.timeout}s") from exc
+            except subprocess.CalledProcessError as exc:
+                raise SlicerError(f"OrcaSlicer slice failed: {exc.stderr or exc.stdout}") from exc
+
+            gcode_bytes = self._extract_gcode_from_output_dir(out_dir)
+            output_gcode_path.parent.mkdir(parents=True, exist_ok=True)
+            output_gcode_path.write_bytes(gcode_bytes)
+
+        grams, minutes, layers = self._parse_orca_gcode_metrics(output_gcode_path)
+        return SliceResult(
+            estimated_grams=grams,
+            estimated_minutes=minutes,
+            layer_count=layers,
+            supports_enabled=supports_enabled,
+            gcode_path=output_gcode_path,
+            gcode_filename=output_gcode_path.name,
+            bounds=union_bounds,
+            command_preview=preview,
+        )
+
 
 def resolve_profiles_for_slot(
     printer: Printer,
@@ -1758,4 +2409,69 @@ def run_slice(
         scale=scale,
         command_preview=preview,
         supports_enabled=supports_enabled,
+    )
+
+
+def run_slice_plate(
+    parts: list[PlatePartSliceSpec],
+    output_gcode_path: Path,
+    printer: Printer,
+    sys_settings: SystemSettings,
+    supports_enabled: bool = True,
+) -> SliceResult:
+    """Slice 1..N parts on a build plate (single-color or multi-extruder MMU)."""
+    if not parts:
+        raise SlicerError("At least one part is required for slicing")
+
+    if len(parts) == 1:
+        p = parts[0]
+        return run_slice(
+            oriented_stl_path=p.oriented_stl_path,
+            output_gcode_path=output_gcode_path,
+            printer=printer,
+            slot=p.slot,
+            sys_settings=sys_settings,
+            pos_x_mm=p.pos_x_mm,
+            pos_y_mm=p.pos_y_mm,
+            quat_x=p.quat_x,
+            quat_y=p.quat_y,
+            quat_z=p.quat_z,
+            quat_w=p.quat_w,
+            scale=p.scale,
+            supports_enabled=supports_enabled,
+        )
+
+    if not settings.dev_seed or sys_settings.slicer_mode == "orcaslicer":
+        adapter = OrcaSlicerCliAdapter(cli_path=sys_settings.orca_cli_path)
+        return adapter.slice_plate(
+            parts=parts,
+            output_gcode_path=output_gcode_path,
+            printer=printer,
+            supports_enabled=supports_enabled,
+        )
+
+    primary_slot = parts[0].slot
+    machine_p, process_p, filament_p = resolve_profiles_for_slot(printer, primary_slot)
+    distinct_slots = {p.slot.slot_index for p in parts}
+    is_multicolor = len(distinct_slots) >= 2
+    filament_list = [
+        resolve_profiles_for_slot(printer, p.slot)[2]
+        for p in parts
+    ]
+    valid_fils = [f for f in filament_list if f is not None]
+    preview = OrcaSlicerCliAdapter(cli_path=sys_settings.orca_cli_path).format_command_preview(
+        machine_p,
+        process_p,
+        filament_p,
+        primary_slot.slot_index,
+        supports_enabled=supports_enabled,
+        is_multicolor=is_multicolor,
+        filament_profiles=valid_fils or None,
+    )
+    return MockTrimeshSlicer().slice_plate(
+        parts=parts,
+        output_gcode_path=output_gcode_path,
+        printer=printer,
+        supports_enabled=supports_enabled,
+        command_preview=preview,
     )
