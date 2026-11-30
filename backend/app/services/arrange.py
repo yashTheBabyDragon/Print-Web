@@ -107,60 +107,21 @@ def _split_free_rects(
     return pruned
 
 
-def arrange_parts_2d(
-    parts: list[ArrangePartInput],
+def _pack_with_margin(
+    ordered: list[ArrangePartInput],
     *,
-    bed_x_mm: float,
-    bed_y_mm: float,
-    spacing_mm: float = 6.0,
-    allow_rotation: bool = True,
-) -> list[ArrangePartPlacement]:
-    """Pack parts deterministically via MaxRects BSSF centered around (0, 0).
-
-    Parts that do not fit inside the bed are placed in a clean non-overlapping
-    row just outside the +Y edge of the bed rather than being dropped or stacked.
-    """
-    if not parts:
-        return []
-
-    spacing = max(0.0, float(spacing_mm))
-    bed_w = max(1.0, float(bed_x_mm))
-    bed_h = max(1.0, float(bed_y_mm))
-
-    # Single part stays centered at (0, 0); rotate 90 deg only if it only fits rotated
-    if len(parts) == 1:
-        p = parts[0]
-        w = max(0.5, float(p.size_x_mm))
-        h = max(0.5, float(p.size_y_mm))
-        fits_normal = w <= bed_w + 0.05 and h <= bed_h + 0.05
-        fits_rot = allow_rotation and (h <= bed_w + 0.05 and w <= bed_h + 0.05)
-        rotated = (not fits_normal) and fits_rot
-        overflow = not (fits_normal or fits_rot)
-        return [
-            ArrangePartPlacement(
-                part_id=p.part_id,
-                pos_x_mm=0.0,
-                pos_y_mm=0.0,
-                rotated_90=rotated,
-                overflow=overflow,
-            )
-        ]
-
-    # Expand bin and item dimensions by `spacing` so outer margins aren't wasted
-    # while every pair of adjacent items is separated by at least `spacing`.
-    bin_w = bed_w + spacing
-    bin_h = bed_h + spacing
+    bed_w: float,
+    bed_h: float,
+    spacing: float,
+    allow_rotation: bool,
+    margin_mm: float,
+) -> tuple[list[tuple[int, float, float, float, float, bool]], list[ArrangePartInput]]:
+    """Run one MaxRects BSSF pass inside [bed_w - 2*margin, bed_h - 2*margin]."""
+    usable_w = max(1.0, bed_w - 2.0 * margin_mm)
+    usable_h = max(1.0, bed_h - 2.0 * margin_mm)
+    bin_w = usable_w + spacing
+    bin_h = usable_h + spacing
     free_rects: list[tuple[float, float, float, float]] = [(0.0, 0.0, bin_w, bin_h)]
-
-    ordered = sorted(
-        parts,
-        key=lambda p: (
-            -max(float(p.size_x_mm), float(p.size_y_mm)),
-            -(float(p.size_x_mm) * float(p.size_y_mm)),
-            p.sort_order,
-            p.part_id,
-        ),
-    )
 
     fitted: list[tuple[int, float, float, float, float, bool]] = []
     overflow_items: list[ArrangePartInput] = []
@@ -201,6 +162,83 @@ def arrange_parts_2d(
         bx, by, bpw, bph, actual_w, actual_h, rotated_90 = best_choice
         fitted.append((p.part_id, bx, by, actual_w, actual_h, rotated_90))
         free_rects = _split_free_rects(free_rects, (bx, by, bpw, bph))
+
+    return fitted, overflow_items
+
+
+def arrange_parts_2d(
+    parts: list[ArrangePartInput],
+    *,
+    bed_x_mm: float,
+    bed_y_mm: float,
+    spacing_mm: float = 6.0,
+    allow_rotation: bool = True,
+    bed_margin_mm: float = 8.0,
+) -> list[ArrangePartPlacement]:
+    """Pack parts deterministically via MaxRects BSSF centered around (0, 0).
+
+    Preserves a preferred bed-edge margin (default 8 mm) so skirts and organic
+    tree supports stay cleanly inside the printable area, falling back to
+    zero-margin packing only when doing so fits more parts onto the bed.
+    Parts that do not fit inside the bed are placed in a clean non-overlapping
+    row just outside the +Y edge of the bed rather than being dropped or stacked.
+    """
+    if not parts:
+        return []
+
+    spacing = max(0.0, float(spacing_mm))
+    bed_w = max(1.0, float(bed_x_mm))
+    bed_h = max(1.0, float(bed_y_mm))
+
+    # Single part stays centered at (0, 0); rotate 90 deg only if it only fits rotated
+    if len(parts) == 1:
+        p = parts[0]
+        w = max(0.5, float(p.size_x_mm))
+        h = max(0.5, float(p.size_y_mm))
+        fits_normal = w <= bed_w + 0.05 and h <= bed_h + 0.05
+        fits_rot = allow_rotation and (h <= bed_w + 0.05 and w <= bed_h + 0.05)
+        rotated = (not fits_normal) and fits_rot
+        overflow = not (fits_normal or fits_rot)
+        return [
+            ArrangePartPlacement(
+                part_id=p.part_id,
+                pos_x_mm=0.0,
+                pos_y_mm=0.0,
+                rotated_90=rotated,
+                overflow=overflow,
+            )
+        ]
+
+    ordered = sorted(
+        parts,
+        key=lambda p: (
+            -max(float(p.size_x_mm), float(p.size_y_mm)),
+            -(float(p.size_x_mm) * float(p.size_y_mm)),
+            p.sort_order,
+            p.part_id,
+        ),
+    )
+
+    preferred_margin = max(0.0, min(float(bed_margin_mm), 0.15 * min(bed_w, bed_h)))
+    fitted, overflow_items = _pack_with_margin(
+        ordered,
+        bed_w=bed_w,
+        bed_h=bed_h,
+        spacing=spacing,
+        allow_rotation=allow_rotation,
+        margin_mm=preferred_margin,
+    )
+    if overflow_items and preferred_margin > 0.0:
+        tight_fitted, tight_overflow = _pack_with_margin(
+            ordered,
+            bed_w=bed_w,
+            bed_h=bed_h,
+            spacing=spacing,
+            allow_rotation=allow_rotation,
+            margin_mm=0.0,
+        )
+        if len(tight_fitted) > len(fitted):
+            fitted, overflow_items = tight_fitted, tight_overflow
 
     placements_by_id: dict[int, ArrangePartPlacement] = {}
 

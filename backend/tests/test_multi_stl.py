@@ -155,6 +155,37 @@ def test_arrange_parts_2d_packing_rotation_and_overflow():
             ) >= 80.0
 
 
+def test_arrange_parts_2d_preserves_bed_edge_margin():
+    # Six 71x65 + 94x78 parts on a 300x300 bed should leave >= 8mm margin from bed edges
+    parts = [
+        ArrangePartInput(part_id=1, size_x_mm=71.3, size_y_mm=65.5, sort_order=0),
+        ArrangePartInput(part_id=2, size_x_mm=94.2, size_y_mm=78.6, sort_order=1),
+        ArrangePartInput(part_id=3, size_x_mm=71.3, size_y_mm=65.5, sort_order=2),
+        ArrangePartInput(part_id=4, size_x_mm=71.3, size_y_mm=65.5, sort_order=3),
+        ArrangePartInput(part_id=5, size_x_mm=94.2, size_y_mm=78.6, sort_order=4),
+        ArrangePartInput(part_id=6, size_x_mm=71.3, size_y_mm=65.5, sort_order=5),
+    ]
+    placed = arrange_parts_2d(parts, bed_x_mm=300.0, bed_y_mm=300.0, spacing_mm=6.0, allow_rotation=True)
+    assert all(not p.overflow for p in placed)
+    by_id = {p.part_id: p for p in placed}
+    for inp in parts:
+        plc = by_id[inp.part_id]
+        w = inp.size_y_mm if plc.rotated_90 else inp.size_x_mm
+        h = inp.size_x_mm if plc.rotated_90 else inp.size_y_mm
+        assert plc.pos_x_mm - 0.5 * w >= -150.0 + 7.95
+        assert plc.pos_x_mm + 0.5 * w <= 150.0 - 7.95
+        assert plc.pos_y_mm - 0.5 * h >= -150.0 + 7.95
+        assert plc.pos_y_mm + 0.5 * h <= 150.0 - 7.95
+
+    # Tight fit that requires edge-to-edge packing falls back to 0mm margin instead of overflowing
+    tight = [
+        ArrangePartInput(part_id=1, size_x_mm=145.0, size_y_mm=290.0, sort_order=0),
+        ArrangePartInput(part_id=2, size_x_mm=145.0, size_y_mm=290.0, sort_order=1),
+    ]
+    tight_placed = arrange_parts_2d(tight, bed_x_mm=300.0, bed_y_mm=300.0, spacing_mm=6.0, allow_rotation=False)
+    assert all(not p.overflow for p in tight_placed)
+
+
 # ---------------------------------------------------------------------------
 # 2. Multi-STL upload, append, mesh caching, clone, reorient, delete, arrange
 # ---------------------------------------------------------------------------
