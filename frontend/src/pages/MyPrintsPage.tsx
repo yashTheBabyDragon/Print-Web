@@ -242,6 +242,11 @@ export function MyPrintsPage({
                     <span className="min-w-0 max-w-full truncate text-sm font-semibold text-[#111318] dark:text-[#F4F5F7]">
                       {job.original_filename || job.filename || `Job #${job.id}`}
                     </span>
+                    {(job.part_count ?? 1) > 1 && (
+                      <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[11px] font-medium text-[#5B616E] dark:bg-white/[0.08] dark:text-[#C4C9D4]">
+                        {t.myPrints.partsCountBadge.replace('{count}', String(job.part_count))}
+                      </span>
+                    )}
                     <JobStatusBadge status={job.status} />
                   </div>
 
@@ -249,14 +254,28 @@ export function MyPrintsPage({
                     <span className="font-medium text-[#111318] dark:text-[#E2E5EC]">
                       {job.printer_name || `#${job.printer_id}`}
                     </span>
-                    {job.filament_name && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <span
-                          className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15 dark:border-white/20"
-                          style={{ backgroundColor: job.filament_color_hex || '#00A7D9' }}
-                        />
-                        <span>{job.filament_name}</span>
+                    {job.used_filaments && job.used_filaments.length > 0 ? (
+                      <span className="inline-flex flex-wrap items-center gap-2">
+                        {job.used_filaments.map((uf) => (
+                          <span key={uf.slot_id} className="inline-flex items-center gap-1">
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15 dark:border-white/20"
+                              style={{ backgroundColor: uf.color_hex || '#00A7D9' }}
+                            />
+                            <span>{uf.filament_name || uf.slot_label}</span>
+                          </span>
+                        ))}
                       </span>
+                    ) : (
+                      job.filament_name && (
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15 dark:border-white/20"
+                            style={{ backgroundColor: job.filament_color_hex || '#00A7D9' }}
+                          />
+                          <span>{job.filament_name}</span>
+                        </span>
+                      )
                     )}
                     {job.estimated_grams != null && (
                       <span className="font-mono">

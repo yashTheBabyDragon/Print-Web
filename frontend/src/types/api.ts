@@ -123,6 +123,65 @@ export interface SampleModel {
   description: string;
 }
 
+export interface BoundingBox {
+  min_x: number;
+  max_x: number;
+  min_y: number;
+  max_y: number;
+  min_z: number;
+  max_z: number;
+  width_mm?: number;
+  depth_mm?: number;
+  height_mm?: number;
+}
+
+export interface JobPart {
+  id: number;
+  sort_order: number;
+  name: string;
+  original_filename: string;
+  mesh_url: string;
+  slot_id: number;
+  slot_index?: number;
+  slot_label?: string;
+  filament_id?: number | null;
+  filament_name?: string | null;
+  filament_material?: string | null;
+  filament_color_hex?: string | null;
+  pos_x_mm: number;
+  pos_y_mm: number;
+  quat_x: number;
+  quat_y: number;
+  quat_z: number;
+  quat_w: number;
+  scale: number;
+  bbox?: BoundingBox | null;
+}
+
+export interface JobUsedFilament {
+  slot_id: number;
+  slot_index: number;
+  slot_label: string;
+  filament_id?: number | null;
+  filament_name?: string | null;
+  material?: string | null;
+  color_hex?: string | null;
+}
+
+export interface PartSlicePayload {
+  part_id: number;
+  slot_id?: number;
+  pos_x_mm: number;
+  pos_y_mm: number;
+  quat_x: number;
+  quat_y: number;
+  quat_z: number;
+  quat_w: number;
+  scale: number;
+}
+
+export type PartTransformSync = PartSlicePayload;
+
 export interface TransformPayload {
   printer_id: number;
   slot_id: number;
@@ -134,9 +193,15 @@ export interface TransformPayload {
   quat_w: number;
   scale: number;
   supports_enabled?: boolean;
+  parts?: PartSlicePayload[];
 }
 
 export type SliceTransformPayload = TransformPayload;
+
+export interface DeletePartResponse {
+  deleted_job: boolean;
+  job: JobDetail | null;
+}
 
 export interface BudgetCheck {
   within_grams: boolean;
@@ -184,6 +249,10 @@ export interface JobDetail {
   admin_note?: string | null;
   teacher_id?: number | null;
   teacher_name?: string | null;
+  parts?: JobPart[];
+  part_count?: number;
+  is_multicolor?: boolean;
+  used_filaments?: JobUsedFilament[];
   created_at?: string;
   updated_at?: string;
 }

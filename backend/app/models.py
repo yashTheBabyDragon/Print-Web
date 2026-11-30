@@ -367,3 +367,54 @@ class PrintJob(Base):
     filament: Mapped[Optional[Filament]] = relationship("Filament")
     reviewed_by: Mapped[Optional[User]] = relationship("User", foreign_keys=[reviewed_by_id])
     teacher: Mapped[Optional[User]] = relationship("User", foreign_keys=[teacher_id])
+    parts: Mapped[list[PrintJobPart]] = relationship(
+        "PrintJobPart",
+        back_populates="job",
+        order_by="PrintJobPart.sort_order, PrintJobPart.id",
+        cascade="all, delete-orphan",
+    )
+
+
+class PrintJobPart(Base):
+    """Single STL part placed on a PrintJob build plate."""
+
+    __tablename__ = "print_job_parts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("print_jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    original_stl_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    oriented_stl_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    preview_stl_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    slot_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("printer_slots.id"), nullable=False
+    )
+    filament_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("filaments.id", ondelete="SET NULL"), nullable=True
+    )
+
+    pos_x_mm: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    pos_y_mm: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    quat_x: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    quat_y: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    quat_z: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    quat_w: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    scale: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+
+    bbox_min_x: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    bbox_max_x: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    bbox_min_y: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    bbox_max_y: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    bbox_min_z: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    bbox_max_z: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    job: Mapped[PrintJob] = relationship("PrintJob", back_populates="parts")
+    slot: Mapped[PrinterSlot] = relationship("PrinterSlot")
+    filament: Mapped[Optional[Filament]] = relationship("Filament")

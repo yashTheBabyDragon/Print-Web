@@ -267,6 +267,19 @@ export function AdminApprovalsTab({
                       <span className="text-sm font-semibold text-[#111318] dark:text-[#F4F5F7]">
                         {job.original_filename || job.filename || `Job #${job.id}`}
                       </span>
+                      {(job.part_count ?? 1) > 1 && (
+                        <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[11px] font-medium text-[#5B616E] dark:bg-white/[0.08] dark:text-[#C4C9D4]">
+                          {t.admin.approvals.partsCountBadge.replace(
+                            '{count}',
+                            String(job.part_count)
+                          )}
+                        </span>
+                      )}
+                      {job.is_multicolor && (
+                        <span className="rounded-full bg-violet-500/12 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:text-violet-300">
+                          {t.admin.approvals.multicolorBadge}
+                        </span>
+                      )}
                       <JobStatusBadge status={job.status} />
                       <span className="rounded-full bg-[#00A7D9]/12 px-2.5 py-0.5 text-[11px] font-medium text-[#007BA3] dark:text-[#38C6F4]">
                         {t.admin.approvals.assignedTeacher}:{' '}
@@ -281,7 +294,29 @@ export function AdminApprovalsTab({
                         </strong>
                       </span>
                       <span>{job.printer_name || `#${job.printer_id}`}</span>
-                      {job.filament_name && <span>{job.filament_name}</span>}
+                      {job.used_filaments && job.used_filaments.length > 0 ? (
+                        <span className="inline-flex flex-wrap items-center gap-2">
+                          {job.used_filaments.map((uf) => (
+                            <span key={uf.slot_id} className="inline-flex items-center gap-1">
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15 dark:border-white/20"
+                                style={{ backgroundColor: uf.color_hex || '#00A7D9' }}
+                              />
+                              <span>{uf.filament_name || uf.slot_label}</span>
+                            </span>
+                          ))}
+                        </span>
+                      ) : (
+                        job.filament_name && (
+                          <span className="inline-flex items-center gap-1">
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15 dark:border-white/20"
+                              style={{ backgroundColor: job.filament_color_hex || '#00A7D9' }}
+                            />
+                            <span>{job.filament_name}</span>
+                          </span>
+                        )
+                      )}
                       {job.estimated_grams != null && (
                         <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
                           {job.estimated_grams.toFixed(1)} g
@@ -395,6 +430,23 @@ export function AdminApprovalsTab({
                   <span className="font-medium text-[#111318] dark:text-[#F4F5F7]">
                     {job.original_filename || job.filename}
                   </span>
+                  {(job.part_count ?? 1) > 1 && (
+                    <span className="rounded-full bg-black/[0.06] px-2 py-0.5 text-[10px] font-medium text-[#5B616E] dark:bg-white/[0.08] dark:text-[#C4C9D4]">
+                      {t.admin.approvals.partsCountBadge.replace('{count}', String(job.part_count))}
+                    </span>
+                  )}
+                  {job.used_filaments && job.used_filaments.length > 1 && (
+                    <span className="inline-flex items-center gap-1">
+                      {job.used_filaments.map((uf) => (
+                        <span
+                          key={uf.slot_id}
+                          title={uf.filament_name || uf.slot_label}
+                          className="h-2.5 w-2.5 rounded-full border border-black/15 dark:border-white/20"
+                          style={{ backgroundColor: uf.color_hex || '#00A7D9' }}
+                        />
+                      ))}
+                    </span>
+                  )}
                   <span className="font-mono tabular-nums text-[#5B616E] dark:text-[#9399A6]">
                     ({job.user_da || `#${job.user_id}`})
                   </span>

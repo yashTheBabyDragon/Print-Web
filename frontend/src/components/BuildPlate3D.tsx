@@ -8,9 +8,11 @@ import {
   ChevronDown,
   ChevronUp,
   Compass,
+  Copy,
   Crosshair,
   Eye,
   Layers,
+  LayoutGrid,
   Loader2,
   Lock,
   Magnet,
@@ -23,11 +25,13 @@ import {
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useTheme } from '../context/ThemeContext';
 import { useI18n } from '../i18n';
+import { computeOverlappingPartIds, mergeBounds3D } from '../three/arrange';
 import {
   FEATURE_COLORS,
   GCODE_FEATURE_ORDER,
@@ -67,20 +71,46 @@ export interface BoundingDimensions {
   outOfBounds: boolean;
 }
 
-interface BuildPlate3DProps {
-  jobId: number | null;
+export interface PlatePartItem {
+  id: number;
+  name: string;
+  originalFilename: string;
+  meshUrl: string;
   meshVersion: number;
+  slotId: number;
+  slotIndex: number;
+  filamentColor: string;
+  transform: MeshTransformState;
+}
+
+export interface PlateBoundsSummary {
+  selectedBounds: BoundingDimensions;
+  plateBounds: BoundingDimensions;
+  outOfBoundsPartIds: number[];
+  overlappingPartIds: number[];
+}
+
+export interface BuildPlate3DProps {
+  jobId: number | null;
+  parts: PlatePartItem[];
+  selectedPartId: number | null;
+  onSelectPart: (partId: number | null) => void;
+  onPartTransformChange: (partId: number, next: MeshTransformState) => void;
+  onPlateBoundsChange?: (summary: PlateBoundsSummary) => void;
+  onDropFiles?: (files: File[]) => void;
+  onArrange?: (opts: { spacingMm: number; allowRotation: boolean }) => void;
+  arranging?: boolean;
+  onClonePart?: (partId: number, count: number) => void;
+  cloning?: boolean;
+  onDeletePart?: (partId: number) => void;
+  onReorientPart?: (partId: number) => void;
+  reorienting?: boolean;
+  extruderColors?: Record<number, string>;
   isVisible?: boolean;
   bedX: number;
   bedY: number;
   bedZ: number;
   filamentColor: string;
-  transform: MeshTransformState;
-  onTransformChange: (next: MeshTransformState) => void;
-  onReorient?: () => void;
-  reorienting?: boolean;
-  onBoundsChange?: (bounds: BoundingDimensions) => void;
-  onDropFile?: (file: File) => void;
   workspaceMode?: WorkspaceMode;
   onWorkspaceModeChange?: (mode: WorkspaceMode) => void;
   canPreview?: boolean;
@@ -91,7 +121,7 @@ interface BuildPlate3DProps {
   onPreviewStateChange?: (state: PreviewStatusState) => void;
 }
 
-type ToolMode = 'move' | 'rotate' | 'scale' | 'snap';
+type ToolMode = 'move' | 'rotate' | 'scale' | 'snap' | 'arrange' | 'clone';
 
 const RAD2DEG = 180 / Math.PI;
 const DEG2RAD = Math.PI / 180;
@@ -256,6 +286,31 @@ function disposeObject3D(root: THREE.Object3D): void {
   });
 }
 
+interface CachedGeometryEntry {
+  geometry: THREE.BufferGeometry;
+  meshCenterOffset: THREE.Vector3;
+  boundsVerts: THREE.Vector3[];
+}
+
+interface PartSceneInstance {
+  partId: number;
+  cacheKey: string;
+  pivot: THREE.Group;
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+  meshCenterOffset: THREE.Vector3;
+  boundsVerts: THREE.Vector3[];
+  baseColor: string;
+  latestBox: THREE.Box3 | null;
+}
+
+const ZERO_BOUNDING_DIMENSIONS: BoundingDimensions = {
+  widthMm: 0,
+  depthMm: 0,
+  heightMm: 0,
+  outOfBounds: false,
+};
+
 function computeExactWorldBox(
   mesh: THREE.Mesh,
   hullLocalVertices: THREE.Vector3[]
@@ -283,18 +338,25 @@ function computeExactWorldBox(
 
 export function BuildPlate3D({
   jobId,
-  meshVersion,
+  parts,
+  selectedPartId,
+  onSelectPart,
+  onPartTransformChange,
+  onPlateBoundsChange,
+  onDropFiles,
+  onArrange,
+  arranging = false,
+  onClonePart,
+  cloning = false,
+  onDeletePart,
+  onReorientPart,
+  reorienting = false,
+  extruderColors,
   isVisible = true,
   bedX,
   bedY,
   bedZ,
   filamentColor,
-  transform,
-  onTransformChange,
-  onReorient,
-  reorienting = false,
-  onBoundsChange,
-  onDropFile,
   workspaceMode = 'prepare',
   onWorkspaceModeChange,
   canPreview = false,
@@ -319,22 +381,38 @@ export function BuildPlate3D({
   const transformControlsRef = useRef<TransformControls | null>(null);
   const bedGroupRef = useRef<THREE.Group | null>(null);
   const volumeBoxRef = useRef<THREE.LineSegments | null>(null);
-  const pivotGroupRef = useRef<THREE.Group | null>(null);
-  const meshRef = useRef<THREE.Mesh | null>(null);
+  const partsGroupRef = useRef<THREE.Group | null>(null);
+  const partInstancesRef = useRef<Map<number, PartSceneInstance>>(new Map());
+  const geometryCacheRef = useRef<Map<string, CachedGeometryEntry>>(new Map());
+  const geometryInFlightRef = useRef<Map<string, Promise<CachedGeometryEntry>>>(new Map());
   const scaleGizmoRef = useRef<UniformScaleGizmo | null>(null);
   const layOverlayRef = useRef<LayOnFaceOverlay | null>(null);
   const gcodePreviewRef = useRef<GcodePreviewRenderer | null>(null);
 
-  const transformRef = useRef(transform);
-  transformRef.current = transform;
-  const onTransformChangeRef = useRef(onTransformChange);
-  onTransformChangeRef.current = onTransformChange;
-  const onBoundsChangeRef = useRef(onBoundsChange);
-  onBoundsChangeRef.current = onBoundsChange;
+  const partsRef = useRef(parts);
+  partsRef.current = parts;
+  const selectedPartIdRef = useRef(selectedPartId);
+  selectedPartIdRef.current = selectedPartId;
+  const selectedPart = useMemo(
+    () => parts.find((p) => p.id === selectedPartId) ?? null,
+    [parts, selectedPartId]
+  );
+  const selectedPartRef = useRef(selectedPart);
+  selectedPartRef.current = selectedPart;
+
+  const onSelectPartRef = useRef(onSelectPart);
+  onSelectPartRef.current = onSelectPart;
+  const onPartTransformChangeRef = useRef(onPartTransformChange);
+  onPartTransformChangeRef.current = onPartTransformChange;
+  const onPlateBoundsChangeRef = useRef(onPlateBoundsChange);
+  onPlateBoundsChangeRef.current = onPlateBoundsChange;
   const onPreviewStateChangeRef = useRef(onPreviewStateChange);
   onPreviewStateChangeRef.current = onPreviewStateChange;
   const workspaceModeRef = useRef<WorkspaceMode>(workspaceMode);
   workspaceModeRef.current = workspaceMode;
+  const filamentColorRef = useRef(filamentColor);
+  filamentColorRef.current = filamentColor;
+
   const [isMobileViewport, setIsMobileViewport] = useState(
     typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
@@ -348,8 +426,6 @@ export function BuildPlate3D({
 
   const isDraggingGizmoRef = useRef(false);
   const lastBuiltScaleRef = useRef(1.0);
-  const boundsVertsRef = useRef<THREE.Vector3[]>([]);
-  const meshCenterOffsetRef = useRef(new THREE.Vector3());
   const layBuiltKeyRef = useRef<string | null>(null);
   const requestRenderRef = useRef<() => void>(() => {});
   const requestShadowUpdateRef = useRef<() => void>(() => {});
@@ -365,14 +441,17 @@ export function BuildPlate3D({
   const [facetCount, setFacetCount] = useState(0);
   const [minZMm, setMinZMm] = useState(0);
 
+  const [arrangeSpacing, setArrangeSpacing] = useState(6);
+  const [arrangeAllowRotation, setArrangeAllowRotation] = useState(true);
+  const [cloneCount, setCloneCount] = useState(1);
+
   const [loadingMesh, setLoadingMesh] = useState(false);
   const [meshError, setMeshError] = useState<string | null>(null);
-  const [bounds, setBounds] = useState<BoundingDimensions>({
-    widthMm: 0,
-    depthMm: 0,
-    heightMm: 0,
-    outOfBounds: false,
-  });
+  const [selectedBounds, setSelectedBounds] = useState<BoundingDimensions>(ZERO_BOUNDING_DIMENSIONS);
+  const [plateBounds, setPlateBounds] = useState<BoundingDimensions>(ZERO_BOUNDING_DIMENSIONS);
+  const [outOfBoundsPartIds, setOutOfBoundsPartIds] = useState<number[]>([]);
+  const [overlappingPartIds, setOverlappingPartIds] = useState<number[]>([]);
+  const lastSummarySigRef = useRef<string>('');
 
   // Preview state
   const [parsedGcode, setParsedGcode] = useState<ParsedGcode | null>(null);
@@ -388,147 +467,263 @@ export function BuildPlate3D({
   const [showTravels, setShowTravels] = useState(false);
   const [legendOpen, setLegendOpen] = useState(true);
 
-  const evaluateBoundsFromBox = useCallback((finalBox: THREE.Box3) => {
-    if (finalBox.isEmpty()) return;
+  const getExactPartBox = useCallback((inst: PartSceneInstance) => {
+    const isSel = inst.partId === selectedPartIdRef.current;
+    const hullVerts =
+      isSel && layBuiltKeyRef.current !== null
+        ? (layOverlayRef.current?.getHullLocalVertices() ?? [])
+        : [];
+    const verts = hullVerts.length > 0 ? hullVerts : inst.boundsVerts;
+    return computeExactWorldBox(inst.mesh, verts);
+  }, []);
+
+  const recomputePlateBoundsAndHighlights = useCallback(() => {
     const { bedX: bx, bedY: by, bedZ: bz, theme: curTheme } = bedDimsRef.current;
-    const size = new THREE.Vector3();
-    finalBox.getSize(size);
-    setMinZMm(Number(finalBox.min.z.toFixed(3)));
-
     const eps = 0.05;
-    const outOfBounds =
-      finalBox.min.x < -bx / 2 - eps ||
-      finalBox.max.x > bx / 2 + eps ||
-      finalBox.min.y < -by / 2 - eps ||
-      finalBox.max.y > by / 2 + eps ||
-      finalBox.min.z < -eps ||
-      finalBox.max.z > bz + eps;
+    const currentParts = partsRef.current;
+    const curSelId = selectedPartIdRef.current;
 
-    const nextBounds: BoundingDimensions = {
-      widthMm: size.x,
-      depthMm: size.y,
-      heightMm: size.z,
-      outOfBounds,
+    const boxes2D: Array<{ id: number; minX: number; maxX: number; minY: number; maxY: number }> = [];
+    const boxes3D: Array<{
+      minX: number;
+      maxX: number;
+      minY: number;
+      maxY: number;
+      minZ: number;
+      maxZ: number;
+      outOfBounds: boolean;
+    }> = [];
+    const oobIds: number[] = [];
+    let nextSelectedBounds: BoundingDimensions = ZERO_BOUNDING_DIMENSIONS;
+    let nextMinZ = 0;
+
+    for (const part of currentParts) {
+      const inst = partInstancesRef.current.get(part.id);
+      if (!inst) continue;
+      const box = inst.latestBox ?? getExactPartBox(inst);
+      inst.latestBox = box;
+      if (box.isEmpty()) continue;
+
+      const size = new THREE.Vector3();
+      box.getSize(size);
+      const partOob =
+        box.min.x < -bx / 2 - eps ||
+        box.max.x > bx / 2 + eps ||
+        box.min.y < -by / 2 - eps ||
+        box.max.y > by / 2 + eps ||
+        box.min.z < -eps ||
+        box.max.z > bz + eps;
+
+      if (partOob) oobIds.push(part.id);
+      boxes2D.push({
+        id: part.id,
+        minX: box.min.x,
+        maxX: box.max.x,
+        minY: box.min.y,
+        maxY: box.max.y,
+      });
+      boxes3D.push({
+        minX: box.min.x,
+        maxX: box.max.x,
+        minY: box.min.y,
+        maxY: box.max.y,
+        minZ: box.min.z,
+        maxZ: box.max.z,
+        outOfBounds: partOob,
+      });
+
+      if (part.id === curSelId) {
+        nextMinZ = Number(box.min.z.toFixed(3));
+        nextSelectedBounds = {
+          widthMm: size.x,
+          depthMm: size.y,
+          heightMm: size.z,
+          outOfBounds: partOob,
+        };
+      }
+    }
+
+    const overlapIds = computeOverlappingPartIds(boxes2D, eps);
+    const merged = mergeBounds3D(boxes3D, { bedX: bx, bedY: by, bedZ: bz, epsilon: eps });
+    const nextPlateBounds: BoundingDimensions = {
+      widthMm: merged.widthMm,
+      depthMm: merged.depthMm,
+      heightMm: merged.heightMm,
+      outOfBounds: merged.outOfBounds,
     };
-    setBounds(nextBounds);
-    onBoundsChangeRef.current?.(nextBounds);
+
+    const oobSet = new Set(oobIds);
+    const overlapSet = new Set(overlapIds);
+
+    for (const part of currentParts) {
+      const inst = partInstancesRef.current.get(part.id);
+      if (!inst) continue;
+      const isSel = part.id === curSelId;
+      const isOob = oobSet.has(part.id);
+      const isOverlap = overlapSet.has(part.id);
+      inst.baseColor = part.filamentColor || filamentColorRef.current || '#00A7D9';
+      inst.material.color.set(inst.baseColor);
+      if (isOob) {
+        inst.material.emissive.set('#E11D48');
+        inst.material.emissiveIntensity = isSel ? 0.34 : 0.26;
+      } else if (isOverlap) {
+        inst.material.emissive.set('#F59E0B');
+        inst.material.emissiveIntensity = isSel ? 0.28 : 0.2;
+      } else if (isSel) {
+        inst.material.emissive.set('#00A7D9');
+        inst.material.emissiveIntensity = 0.16;
+      } else {
+        inst.material.emissive.setHex(0x000000);
+        inst.material.emissiveIntensity = 0;
+      }
+    }
 
     if (volumeBoxRef.current) {
       const mat = volumeBoxRef.current.material as THREE.LineBasicMaterial;
-      mat.color.set(outOfBounds ? '#E11D48' : curTheme === 'dark' ? '#363A45' : '#C3C8D4');
-      mat.opacity = outOfBounds ? 0.9 : 0.4;
+      mat.color.set(nextPlateBounds.outOfBounds ? '#E11D48' : curTheme === 'dark' ? '#363A45' : '#C3C8D4');
+      mat.opacity = nextPlateBounds.outOfBounds ? 0.9 : 0.4;
     }
-  }, []);
 
-  const getExactMeshBox = useCallback((mesh: THREE.Mesh) => {
-    const hullVerts = layOverlayRef.current?.getHullLocalVertices() ?? [];
-    const verts = hullVerts.length > 0 ? hullVerts : boundsVertsRef.current;
-    return computeExactWorldBox(mesh, verts);
-  }, []);
+    setMinZMm(nextMinZ);
+    const sig = `${nextSelectedBounds.widthMm.toFixed(2)},${nextSelectedBounds.depthMm.toFixed(2)},${nextSelectedBounds.heightMm.toFixed(2)},${nextSelectedBounds.outOfBounds}|${nextPlateBounds.widthMm.toFixed(2)},${nextPlateBounds.depthMm.toFixed(2)},${nextPlateBounds.heightMm.toFixed(2)},${nextPlateBounds.outOfBounds}|${oobIds.join(',')}|${overlapIds.join(',')}`;
+    if (sig !== lastSummarySigRef.current) {
+      lastSummarySigRef.current = sig;
+      setSelectedBounds(nextSelectedBounds);
+      setPlateBounds(nextPlateBounds);
+      setOutOfBoundsPartIds(oobIds);
+      setOverlappingPartIds(overlapIds);
+      onPlateBoundsChangeRef.current?.({
+        selectedBounds: nextSelectedBounds,
+        plateBounds: nextPlateBounds,
+        outOfBoundsPartIds: oobIds,
+        overlappingPartIds: overlapIds,
+      });
+    }
+  }, [getExactPartBox]);
 
-  const syncPivotTransform = useCallback(
-    (tr: MeshTransformState) => {
-      if (isDraggingGizmoRef.current) return;
-      const pivot = pivotGroupRef.current;
-      const mesh = meshRef.current;
-      if (!pivot || !mesh) return;
-
+  const syncPartPivotTransform = useCallback(
+    (inst: PartSceneInstance, tr: MeshTransformState) => {
       const quat = new THREE.Quaternion(tr.quatX, tr.quatY, tr.quatZ, tr.quatW).normalize();
-      pivot.quaternion.copy(quat);
-      pivot.scale.setScalar(tr.scale);
-      pivot.position.set(0, 0, 0);
-      pivot.updateMatrixWorld(true);
+      inst.pivot.quaternion.copy(quat);
+      inst.pivot.scale.setScalar(tr.scale);
+      inst.pivot.position.set(0, 0, 0);
+      inst.pivot.updateMatrixWorld(true);
 
-      const box = getExactMeshBox(mesh);
+      const box = getExactPartBox(inst);
       if (box.isEmpty()) return;
 
       const center = new THREE.Vector3();
       box.getCenter(center);
 
-      pivot.position.set(tr.posX - center.x, tr.posY - center.y, -box.min.z);
-      pivot.updateMatrixWorld(true);
-
-      const finalBox = getExactMeshBox(mesh);
-      evaluateBoundsFromBox(finalBox);
-
-      if (
-        activeToolRef.current === 'scale' &&
-        scaleGizmoRef.current &&
-        cameraRef.current &&
-        scaleGizmoRef.current.group.visible
-      ) {
-        scaleGizmoRef.current.updateFromBox(finalBox, cameraRef.current);
-      }
-
-      requestShadowUpdateRef.current();
+      inst.pivot.position.set(tr.posX - center.x, tr.posY - center.y, -box.min.z);
+      inst.pivot.updateMatrixWorld(true);
+      inst.latestBox = getExactPartBox(inst);
     },
-    [evaluateBoundsFromBox, getExactMeshBox]
+    [getExactPartBox]
   );
 
-  const configureGizmoForTool = useCallback((tool: ToolMode | null) => {
-    const tc = transformControlsRef.current;
-    const pivot = pivotGroupRef.current;
-    const scaleGizmo = scaleGizmoRef.current;
-    const layOverlay = layOverlayRef.current;
-    const isPrepare = workspaceModeRef.current === 'prepare';
-    const hasMesh = Boolean(pivot && meshRef.current && isPrepare);
-    const effectiveTool = isMobileViewportRef.current ? null : tool;
-
-    if (layOverlay) {
-      layOverlay.group.visible = effectiveTool === 'snap' && hasMesh;
-      if (!hasMesh || effectiveTool !== 'snap') {
-        layOverlay.setHoveredObject(null);
+  const syncAllPartTransforms = useCallback(() => {
+    for (const part of partsRef.current) {
+      if (isDraggingGizmoRef.current && part.id === selectedPartIdRef.current) {
+        continue;
+      }
+      const inst = partInstancesRef.current.get(part.id);
+      if (inst) {
+        syncPartPivotTransform(inst, part.transform);
       }
     }
+    recomputePlateBoundsAndHighlights();
 
-    if (scaleGizmo) {
-      if (isPrepare && effectiveTool === 'scale' && meshRef.current && pivot && cameraRef.current) {
-        scaleGizmo.group.visible = true;
-        pivot.updateMatrixWorld(true);
-        const box = getExactMeshBox(meshRef.current);
-        scaleGizmo.updateFromBox(box, cameraRef.current);
-      } else {
-        if (scaleGizmo.isDragging) {
-          scaleGizmo.endDrag();
-          isDraggingGizmoRef.current = false;
-          if (controlsRef.current) {
-            controlsRef.current.enabled = true;
-          }
-        }
-        scaleGizmo.setHovered(false);
-        scaleGizmo.group.visible = false;
-      }
-    }
-
-    if (!tc) return;
-
+    const selId = selectedPartIdRef.current;
+    const selInst = selId !== null ? partInstancesRef.current.get(selId) : undefined;
     if (
-      !hasMesh ||
-      !pivot ||
-      effectiveTool === null ||
-      effectiveTool === 'snap' ||
-      effectiveTool === 'scale'
+      selInst &&
+      activeToolRef.current === 'scale' &&
+      scaleGizmoRef.current &&
+      cameraRef.current &&
+      scaleGizmoRef.current.group.visible &&
+      !scaleGizmoRef.current.isDragging
     ) {
-      tc.detach();
-      return;
+      const box = selInst.latestBox ?? getExactPartBox(selInst);
+      if (!box.isEmpty()) {
+        scaleGizmoRef.current.updateFromBox(box, cameraRef.current);
+      }
     }
 
-    tc.attach(pivot);
-    if (effectiveTool === 'move') {
-      tc.setMode('translate');
-      tc.setSpace('world');
-      tc.showX = true;
-      tc.showY = true;
-      tc.showZ = false;
-    } else if (effectiveTool === 'rotate') {
-      tc.setMode('rotate');
-      tc.setSpace('world');
-      tc.showX = true;
-      tc.showY = true;
-      tc.showZ = true;
-    }
-    requestRenderRef.current();
-  }, [getExactMeshBox]);
+    requestShadowUpdateRef.current();
+  }, [getExactPartBox, recomputePlateBoundsAndHighlights, syncPartPivotTransform]);
+
+  const configureGizmoForTool = useCallback(
+    (tool: ToolMode | null) => {
+      const tc = transformControlsRef.current;
+      const scaleGizmo = scaleGizmoRef.current;
+      const layOverlay = layOverlayRef.current;
+      const isPrepare = workspaceModeRef.current === 'prepare';
+      const selId = selectedPartIdRef.current;
+      const selInst = selId !== null ? partInstancesRef.current.get(selId) : undefined;
+      const hasSel = Boolean(selInst && isPrepare);
+      const effectiveTool = isMobileViewportRef.current ? null : tool;
+
+      if (layOverlay) {
+        if (selInst) {
+          if (layOverlay.group.parent !== selInst.pivot) {
+            layOverlay.group.parent?.remove(layOverlay.group);
+            selInst.pivot.add(layOverlay.group);
+          }
+        } else {
+          layOverlay.group.parent?.remove(layOverlay.group);
+        }
+        layOverlay.group.visible = effectiveTool === 'snap' && hasSel;
+        if (!hasSel || effectiveTool !== 'snap') {
+          layOverlay.setHoveredObject(null);
+        }
+      }
+
+      if (scaleGizmo) {
+        if (isPrepare && effectiveTool === 'scale' && selInst && cameraRef.current) {
+          scaleGizmo.group.visible = true;
+          selInst.pivot.updateMatrixWorld(true);
+          const box = getExactPartBox(selInst);
+          scaleGizmo.updateFromBox(box, cameraRef.current);
+        } else {
+          if (scaleGizmo.isDragging) {
+            scaleGizmo.endDrag();
+            isDraggingGizmoRef.current = false;
+            if (controlsRef.current) {
+              controlsRef.current.enabled = true;
+            }
+          }
+          scaleGizmo.setHovered(false);
+          scaleGizmo.group.visible = false;
+        }
+      }
+
+      if (!tc) return;
+
+      if (!hasSel || !selInst || (effectiveTool !== 'move' && effectiveTool !== 'rotate')) {
+        tc.detach();
+        requestRenderRef.current();
+        return;
+      }
+
+      tc.attach(selInst.pivot);
+      if (effectiveTool === 'move') {
+        tc.setMode('translate');
+        tc.setSpace('world');
+        tc.showX = true;
+        tc.showY = true;
+        tc.showZ = false;
+      } else if (effectiveTool === 'rotate') {
+        tc.setMode('rotate');
+        tc.setSpace('world');
+        tc.showX = true;
+        tc.showY = true;
+        tc.showZ = true;
+      }
+      requestRenderRef.current();
+    },
+    [getExactPartBox]
+  );
 
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return;
@@ -613,10 +808,10 @@ export function BuildPlate3D({
     scene.add(bedGroup);
     bedGroupRef.current = bedGroup;
 
-    const pivotGroup = new THREE.Group();
-    pivotGroup.visible = workspaceModeRef.current === 'prepare';
-    scene.add(pivotGroup);
-    pivotGroupRef.current = pivotGroup;
+    const partsGroup = new THREE.Group();
+    partsGroup.visible = workspaceModeRef.current === 'prepare';
+    scene.add(partsGroup);
+    partsGroupRef.current = partsGroup;
 
     const gcodePreview = new GcodePreviewRenderer();
     gcodePreview.group.visible = workspaceModeRef.current === 'preview';
@@ -625,7 +820,6 @@ export function BuildPlate3D({
 
     const layOverlay = new LayOnFaceOverlay();
     layOverlay.group.visible = false;
-    pivotGroup.add(layOverlay.group);
     layOverlayRef.current = layOverlay;
 
     const scaleGizmo = new UniformScaleGizmo();
@@ -642,6 +836,11 @@ export function BuildPlate3D({
     let isDisposed = false;
     let isInRenderFrame = false;
 
+    const getSelectedInst = (): PartSceneInstance | undefined => {
+      const selId = selectedPartIdRef.current;
+      return selId !== null ? partInstancesRef.current.get(selId) : undefined;
+    };
+
     const renderFrame = () => {
       animId = 0;
       if (isDisposed) return;
@@ -650,15 +849,16 @@ export function BuildPlate3D({
       const cameraMoved = controls.update();
       isInRenderFrame = false;
 
+      const selInst = getSelectedInst();
       if (
         workspaceModeRef.current === 'prepare' &&
         activeToolRef.current === 'scale' &&
-        meshRef.current &&
+        selInst &&
         scaleGizmo.group.visible &&
         !scaleGizmo.isDragging
       ) {
-        pivotGroup.updateMatrixWorld(true);
-        const box = getExactMeshBox(meshRef.current);
+        selInst.pivot.updateMatrixWorld(true);
+        const box = getExactPartBox(selInst);
         if (!box.isEmpty()) {
           scaleGizmo.updateFromBox(box, camera);
         }
@@ -697,50 +897,54 @@ export function BuildPlate3D({
       isDraggingGizmoRef.current = isDragging;
       controls.enabled = !isDragging;
       if (!isDragging) {
-        syncPivotTransform(transformRef.current);
+        syncAllPartTransforms();
       } else {
         requestRender();
       }
     };
 
     const onObjectChange = () => {
-      if (!meshRef.current) return;
+      const selInst = getSelectedInst();
+      const selPart = selectedPartRef.current;
+      if (!selInst || !selPart) return;
       const tool = activeToolRef.current;
 
       if (tool === 'move') {
-        pivotGroup.updateMatrixWorld(true);
-        const box = getExactMeshBox(meshRef.current);
+        selInst.pivot.updateMatrixWorld(true);
+        const box = getExactPartBox(selInst);
         if (box.isEmpty()) return;
         if (Math.abs(box.min.z) > 1e-5) {
-          pivotGroup.position.z += -box.min.z;
-          pivotGroup.updateMatrixWorld(true);
+          selInst.pivot.position.z += -box.min.z;
+          selInst.pivot.updateMatrixWorld(true);
         }
-        const finalBox = getExactMeshBox(meshRef.current);
+        const finalBox = getExactPartBox(selInst);
+        selInst.latestBox = finalBox;
         const center = new THREE.Vector3();
         finalBox.getCenter(center);
-        evaluateBoundsFromBox(finalBox);
+        recomputePlateBoundsAndHighlights();
         requestShadowUpdate();
-        onTransformChangeRef.current({
-          ...transformRef.current,
+        onPartTransformChangeRef.current(selPart.id, {
+          ...selPart.transform,
           posX: Number(center.x.toFixed(1)),
           posY: Number(center.y.toFixed(1)),
         });
       } else if (tool === 'rotate') {
-        pivotGroup.updateMatrixWorld(true);
-        const box = getExactMeshBox(meshRef.current);
+        selInst.pivot.updateMatrixWorld(true);
+        const box = getExactPartBox(selInst);
         if (box.isEmpty()) return;
         if (Math.abs(box.min.z) > 1e-5) {
-          pivotGroup.position.z += -box.min.z;
-          pivotGroup.updateMatrixWorld(true);
+          selInst.pivot.position.z += -box.min.z;
+          selInst.pivot.updateMatrixWorld(true);
         }
-        const finalBox = getExactMeshBox(meshRef.current);
+        const finalBox = getExactPartBox(selInst);
+        selInst.latestBox = finalBox;
         const center = new THREE.Vector3();
         finalBox.getCenter(center);
-        evaluateBoundsFromBox(finalBox);
+        recomputePlateBoundsAndHighlights();
         requestShadowUpdate();
-        const q = pivotGroup.quaternion.clone().normalize();
-        onTransformChangeRef.current({
-          ...transformRef.current,
+        const q = selInst.pivot.quaternion.clone().normalize();
+        onPartTransformChangeRef.current(selPart.id, {
+          ...selPart.transform,
           posX: Number(center.x.toFixed(2)),
           posY: Number(center.y.toFixed(2)),
           quatX: q.x,
@@ -758,6 +962,7 @@ export function BuildPlate3D({
     const pointer = new THREE.Vector2();
     const bedPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
     let isDraggingMesh = false;
+    let draggingPartId: number | null = null;
     const dragOffset = new THREE.Vector2();
     let snapDownPos: { x: number; y: number } | null = null;
     let prevScaleHover = false;
@@ -770,7 +975,9 @@ export function BuildPlate3D({
     };
 
     const alignLocalNormalToBed = (localNormal: THREE.Vector3) => {
-      const cur = transformRef.current;
+      const selPart = selectedPartRef.current;
+      if (!selPart) return;
+      const cur = selPart.transform;
       const curQuat = new THREE.Quaternion(cur.quatX, cur.quatY, cur.quatZ, cur.quatW).normalize();
       const worldNormal = localNormal.clone().applyQuaternion(curQuat).normalize();
       const down = new THREE.Vector3(0, 0, -1);
@@ -784,7 +991,7 @@ export function BuildPlate3D({
       }
 
       const nextQuat = alignQuat.multiply(curQuat).normalize();
-      onTransformChangeRef.current({
+      onPartTransformChangeRef.current(selPart.id, {
         ...cur,
         quatX: nextQuat.x,
         quatY: nextQuat.y,
@@ -793,52 +1000,82 @@ export function BuildPlate3D({
       });
     };
 
+    const findInstByMesh = (obj: THREE.Object3D): PartSceneInstance | undefined => {
+      for (const inst of partInstancesRef.current.values()) {
+        if (inst.mesh === obj) return inst;
+      }
+      return undefined;
+    };
+
+    const getAllPartMeshes = (): THREE.Mesh[] => {
+      const meshes: THREE.Mesh[] = [];
+      for (const inst of partInstancesRef.current.values()) {
+        meshes.push(inst.mesh);
+      }
+      return meshes;
+    };
+
     const onPointerDown = (ev: PointerEvent) => {
       if (
         isMobileViewportRef.current ||
         ev.button !== 0 ||
-        !meshRef.current ||
+        partInstancesRef.current.size === 0 ||
         workspaceModeRef.current !== 'prepare'
       ) {
         return;
       }
 
-      if (activeToolRef.current === 'scale') {
+      const selInst = getSelectedInst();
+      const selPart = selectedPartRef.current;
+
+      if (activeToolRef.current === 'scale' && selInst && selPart) {
         updatePointer(ev);
         raycaster.setFromCamera(pointer, camera);
-        pivotGroup.updateMatrixWorld(true);
-        const box = getExactMeshBox(meshRef.current);
-        if (scaleGizmo.beginDrag(raycaster, camera, box, transformRef.current.scale)) {
+        selInst.pivot.updateMatrixWorld(true);
+        const box = getExactPartBox(selInst);
+        if (scaleGizmo.beginDrag(raycaster, camera, box, selPart.transform.scale)) {
           ev.stopPropagation();
           controls.enabled = false;
           isDraggingGizmoRef.current = true;
           renderer.domElement.style.cursor = 'grabbing';
           requestRender();
+          return;
         }
-        return;
       }
 
       if (activeToolRef.current === 'snap' && layOverlay.group.visible) {
-        snapDownPos = { x: ev.clientX, y: ev.clientY };
-        return;
+        updatePointer(ev);
+        raycaster.setFromCamera(pointer, camera);
+        const layHits = raycaster.intersectObjects(layOverlay.getPickables(), false);
+        if (layHits.length > 0 && layOverlay.getFacetLocalNormal(layHits[0].object) !== null) {
+          snapDownPos = { x: ev.clientX, y: ev.clientY };
+          return;
+        }
       }
 
       if (transformControls.dragging || transformControls.axis !== null) return;
 
       updatePointer(ev);
       raycaster.setFromCamera(pointer, camera);
-      const hits = raycaster.intersectObject(meshRef.current, false);
+      const hits = raycaster.intersectObjects(getAllPartMeshes(), false);
       if (hits.length === 0) return;
+
+      const hitInst = findInstByMesh(hits[0].object);
+      if (!hitInst) return;
+      const hitPart = partsRef.current.find((p) => p.id === hitInst.partId);
+      if (!hitPart) return;
+
+      if (hitInst.partId !== selectedPartIdRef.current) {
+        onSelectPartRef.current(hitInst.partId);
+      }
 
       if (activeToolRef.current === 'move') {
         const planeHit = new THREE.Vector3();
         if (raycaster.ray.intersectPlane(bedPlane, planeHit)) {
           isDraggingMesh = true;
+          draggingPartId = hitPart.id;
           controls.enabled = false;
-          dragOffset.set(
-            transformRef.current.posX - planeHit.x,
-            transformRef.current.posY - planeHit.y
-          );
+          dragOffset.set(hitPart.transform.posX - planeHit.x, hitPart.transform.posY - planeHit.y);
           renderer.domElement.style.cursor = 'grabbing';
         }
       }
@@ -847,7 +1084,7 @@ export function BuildPlate3D({
     const onPointerMove = (ev: PointerEvent) => {
       if (
         isMobileViewportRef.current ||
-        !meshRef.current ||
+        partInstancesRef.current.size === 0 ||
         workspaceModeRef.current !== 'prepare'
       ) {
         if (renderer.domElement.style.cursor !== 'default') {
@@ -859,28 +1096,32 @@ export function BuildPlate3D({
       updatePointer(ev);
       raycaster.setFromCamera(pointer, camera);
 
-      if (scaleGizmo.isDragging) {
+      const selInst = getSelectedInst();
+      const selPart = selectedPartRef.current;
+
+      if (scaleGizmo.isDragging && selInst && selPart) {
         const nextScale = scaleGizmo.updateDrag(raycaster);
         if (nextScale !== null) {
-          const cur = transformRef.current;
+          const cur = selPart.transform;
           const quat = new THREE.Quaternion(cur.quatX, cur.quatY, cur.quatZ, cur.quatW).normalize();
-          pivotGroup.quaternion.copy(quat);
-          pivotGroup.scale.setScalar(nextScale);
-          pivotGroup.position.set(0, 0, 0);
-          pivotGroup.updateMatrixWorld(true);
+          selInst.pivot.quaternion.copy(quat);
+          selInst.pivot.scale.setScalar(nextScale);
+          selInst.pivot.position.set(0, 0, 0);
+          selInst.pivot.updateMatrixWorld(true);
 
-          const box = getExactMeshBox(meshRef.current);
+          const box = getExactPartBox(selInst);
           if (!box.isEmpty()) {
             const center = new THREE.Vector3();
             box.getCenter(center);
-            pivotGroup.position.set(cur.posX - center.x, cur.posY - center.y, -box.min.z);
-            pivotGroup.updateMatrixWorld(true);
+            selInst.pivot.position.set(cur.posX - center.x, cur.posY - center.y, -box.min.z);
+            selInst.pivot.updateMatrixWorld(true);
 
-            const finalBox = getExactMeshBox(meshRef.current);
-            evaluateBoundsFromBox(finalBox);
+            const finalBox = getExactPartBox(selInst);
+            selInst.latestBox = finalBox;
+            recomputePlateBoundsAndHighlights();
             scaleGizmo.updateFromBox(finalBox, camera);
             requestShadowUpdate();
-            onTransformChangeRef.current({
+            onPartTransformChangeRef.current(selPart.id, {
               ...cur,
               scale: Number(nextScale.toFixed(4)),
             });
@@ -895,21 +1136,24 @@ export function BuildPlate3D({
         return;
       }
 
-      if (isDraggingMesh) {
-        const planeHit = new THREE.Vector3();
-        if (raycaster.ray.intersectPlane(bedPlane, planeHit)) {
-          const nextX = Number((planeHit.x + dragOffset.x).toFixed(1));
-          const nextY = Number((planeHit.y + dragOffset.y).toFixed(1));
-          onTransformChangeRef.current({
-            ...transformRef.current,
-            posX: nextX,
-            posY: nextY,
-          });
+      if (isDraggingMesh && draggingPartId !== null) {
+        const dragPart = partsRef.current.find((p) => p.id === draggingPartId);
+        if (dragPart) {
+          const planeHit = new THREE.Vector3();
+          if (raycaster.ray.intersectPlane(bedPlane, planeHit)) {
+            const nextX = Number((planeHit.x + dragOffset.x).toFixed(1));
+            const nextY = Number((planeHit.y + dragOffset.y).toFixed(1));
+            onPartTransformChangeRef.current(draggingPartId, {
+              ...dragPart.transform,
+              posX: nextX,
+              posY: nextY,
+            });
+          }
         }
         return;
       }
 
-      if (activeToolRef.current === 'scale') {
+      if (activeToolRef.current === 'scale' && selInst) {
         const hitGizmo = scaleGizmo.isHit(raycaster);
         scaleGizmo.setHovered(hitGizmo);
         if (hitGizmo !== prevScaleHover) {
@@ -936,9 +1180,9 @@ export function BuildPlate3D({
         return;
       }
 
-      const hits = raycaster.intersectObject(meshRef.current, false);
-      if (hits.length > 0 && activeToolRef.current === 'move') {
-        renderer.domElement.style.cursor = 'grab';
+      const hits = raycaster.intersectObjects(getAllPartMeshes(), false);
+      if (hits.length > 0) {
+        renderer.domElement.style.cursor = activeToolRef.current === 'move' ? 'grab' : 'pointer';
       } else {
         renderer.domElement.style.cursor = 'default';
       }
@@ -950,9 +1194,10 @@ export function BuildPlate3D({
         controls.enabled = !transformControls.dragging;
         isDraggingGizmoRef.current = false;
         renderer.domElement.style.cursor = 'default';
-        syncPivotTransform(transformRef.current);
+        syncAllPartTransforms();
       }
 
+      const selInst = getSelectedInst();
       if (snapDownPos !== null) {
         const dx = ev.clientX - snapDownPos.x;
         const dy = ev.clientY - snapDownPos.y;
@@ -962,7 +1207,7 @@ export function BuildPlate3D({
           Math.hypot(dx, dy) < 6 &&
           activeToolRef.current === 'snap' &&
           layOverlay.group.visible &&
-          meshRef.current
+          selInst
         ) {
           updatePointer(ev);
           raycaster.setFromCamera(pointer, camera);
@@ -979,6 +1224,7 @@ export function BuildPlate3D({
 
       if (isDraggingMesh) {
         isDraggingMesh = false;
+        draggingPartId = null;
         controls.enabled = !transformControls.dragging;
         renderer.domElement.style.cursor = 'default';
         requestRender();
@@ -1004,6 +1250,10 @@ export function BuildPlate3D({
     });
     observer.observe(container);
 
+    const partInstances = partInstancesRef.current;
+    const geometryCache = geometryCacheRef.current;
+    const geometryInFlight = geometryInFlightRef.current;
+
     return () => {
       isDisposed = true;
       cancelAnimationFrame(animId);
@@ -1024,16 +1274,23 @@ export function BuildPlate3D({
       scene.remove(scaleGizmo.group);
       scaleGizmo.dispose();
       scaleGizmoRef.current = null;
-      pivotGroup.remove(layOverlay.group);
+      layOverlay.group.parent?.remove(layOverlay.group);
       layOverlay.dispose();
       layOverlayRef.current = null;
-      if (meshRef.current) {
-        pivotGroup.remove(meshRef.current);
-        meshRef.current.geometry.dispose();
-        (meshRef.current.material as THREE.Material).dispose();
-        meshRef.current = null;
+
+      for (const inst of partInstances.values()) {
+        partsGroup.remove(inst.pivot);
+        inst.material.dispose();
       }
-      boundsVertsRef.current = [];
+      partInstances.clear();
+      for (const entry of geometryCache.values()) {
+        entry.geometry.dispose();
+      }
+      geometryCache.clear();
+      geometryInFlight.clear();
+      scene.remove(partsGroup);
+      partsGroupRef.current = null;
+
       disposeObject3D(bedGroup);
       bedGroup.clear();
       scene.remove(gcodePreview.group);
@@ -1118,50 +1375,102 @@ export function BuildPlate3D({
     frontBar.position.set(0, -bedY / 2 - 2, 0.3);
     bedGroup.add(frontBar);
 
-    syncPivotTransform(transformRef.current);
+    syncAllPartTransforms();
     requestShadowUpdateRef.current();
-  }, [bedX, bedY, bedZ, theme, syncPivotTransform]);
+  }, [bedX, bedY, bedZ, theme, syncAllPartTransforms]);
 
-  // Load STL mesh into pivotGroup whenever jobId or meshVersion changes
+  const partsLoadKey = useMemo(
+    () => parts.map((p) => `${p.id}:${p.meshUrl}:${p.meshVersion}`).join('|'),
+    [parts]
+  );
+
+  // Load STL meshes for all parts (sharing cached geometries by meshUrl:meshVersion)
   useEffect(() => {
-    const pivot = pivotGroupRef.current;
-    if (!pivot) return;
+    const partsGroup = partsGroupRef.current;
+    if (!partsGroup) return;
 
-    transformControlsRef.current?.detach();
-    if (scaleGizmoRef.current) {
-      scaleGizmoRef.current.endDrag();
-      scaleGizmoRef.current.group.visible = false;
+    const currentParts = partsRef.current;
+    const activePartKeys = new Map<number, string>();
+    const activeCacheKeys = new Set<string>();
+    for (const part of currentParts) {
+      const ck = `${part.meshUrl}:${part.meshVersion}`;
+      activePartKeys.set(part.id, ck);
+      activeCacheKeys.add(ck);
     }
-    layOverlayRef.current?.dispose();
-    layBuiltKeyRef.current = null;
-    boundsVertsRef.current = [];
-    setFacetCount(0);
-    setBuildingLayOverlay(false);
 
-    if (meshRef.current) {
-      pivot.remove(meshRef.current);
-      meshRef.current.geometry.dispose();
-      (meshRef.current.material as THREE.Material).dispose();
-      meshRef.current = null;
+    // Remove stale or deleted part instances
+    for (const [partId, inst] of Array.from(partInstancesRef.current.entries())) {
+      if (activePartKeys.get(partId) !== inst.cacheKey) {
+        if (layOverlayRef.current?.group.parent === inst.pivot) {
+          layOverlayRef.current.group.parent.remove(layOverlayRef.current.group);
+          layOverlayRef.current.dispose();
+          layBuiltKeyRef.current = null;
+          setFacetCount(0);
+          setBuildingLayOverlay(false);
+        }
+        if (transformControlsRef.current?.object === inst.pivot) {
+          transformControlsRef.current.detach();
+        }
+        partsGroup.remove(inst.pivot);
+        inst.material.dispose();
+        partInstancesRef.current.delete(partId);
+      }
     }
+
+    // Prune unused cached geometries
+    for (const [ck, cached] of Array.from(geometryCacheRef.current.entries())) {
+      if (!activeCacheKeys.has(ck)) {
+        cached.geometry.dispose();
+        geometryCacheRef.current.delete(ck);
+      }
+    }
+
     setMeshError(null);
 
-    if (!jobId) {
-      const zeroBounds = { widthMm: 0, depthMm: 0, heightMm: 0, outOfBounds: false };
-      setBounds(zeroBounds);
-      onBoundsChangeRef.current?.(zeroBounds);
+    if (!jobId || currentParts.length === 0) {
+      transformControlsRef.current?.detach();
+      if (scaleGizmoRef.current) {
+        scaleGizmoRef.current.endDrag();
+        scaleGizmoRef.current.group.visible = false;
+      }
+      layOverlayRef.current?.dispose();
+      layBuiltKeyRef.current = null;
+      setFacetCount(0);
+      setBuildingLayOverlay(false);
+      lastSummarySigRef.current = '';
+      setSelectedBounds(ZERO_BOUNDING_DIMENSIONS);
+      setPlateBounds(ZERO_BOUNDING_DIMENSIONS);
+      setOutOfBoundsPartIds([]);
+      setOverlappingPartIds([]);
+      onPlateBoundsChangeRef.current?.({
+        selectedBounds: ZERO_BOUNDING_DIMENSIONS,
+        plateBounds: ZERO_BOUNDING_DIMENSIONS,
+        outOfBoundsPartIds: [],
+        overlappingPartIds: [],
+      });
       requestShadowUpdateRef.current();
+      return;
+    }
+
+    const missingParts = currentParts.filter((p) => !partInstancesRef.current.has(p.id));
+    if (missingParts.length === 0) {
+      syncAllPartTransforms();
+      configureGizmoForTool(activeToolRef.current);
       return;
     }
 
     let cancelled = false;
     setLoadingMesh(true);
 
-    (async () => {
-      try {
-        const buffer = await api.fetchJobMeshBuffer(jobId);
-        if (cancelled) return;
+    const fetchGeometry = (meshUrl: string, cacheKey: string): Promise<CachedGeometryEntry> => {
+      const existing = geometryCacheRef.current.get(cacheKey);
+      if (existing) return Promise.resolve(existing);
 
+      const inflight = geometryInFlightRef.current.get(cacheKey);
+      if (inflight) return inflight;
+
+      const promise = (async () => {
+        const buffer = await api.fetchPartMeshBuffer(meshUrl);
         const loader = new STLLoader();
         const geometry = loader.parse(buffer);
         if (!geometry.getAttribute('normal')) {
@@ -1172,24 +1481,62 @@ export function BuildPlate3D({
         const rawBox = geometry.boundingBox!;
         const rawCenter = new THREE.Vector3();
         rawBox.getCenter(rawCenter);
-        meshCenterOffsetRef.current.set(-rawCenter.x, -rawCenter.y, -rawCenter.z);
-        boundsVertsRef.current = extractFastBoundsVertices(geometry);
+        const meshCenterOffset = new THREE.Vector3(-rawCenter.x, -rawCenter.y, -rawCenter.z);
+        const boundsVerts = extractFastBoundsVertices(geometry);
+        const entry: CachedGeometryEntry = { geometry, meshCenterOffset, boundsVerts };
+        geometryCacheRef.current.set(cacheKey, entry);
+        return entry;
+      })().finally(() => {
+        geometryInFlightRef.current.delete(cacheKey);
+      });
 
-        const material = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(filamentColor || '#00A7D9'),
-          roughness: 0.38,
-          metalness: 0.06,
-        });
+      geometryInFlightRef.current.set(cacheKey, promise);
+      return promise;
+    };
 
-        const mesh = new THREE.Mesh(geometry, material);
-        mesh.position.set(-rawCenter.x, -rawCenter.y, -rawCenter.z);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        pivot.add(mesh);
-        meshRef.current = mesh;
+    (async () => {
+      try {
+        const entries = await Promise.all(
+          missingParts.map(async (part) => {
+            const cacheKey = `${part.meshUrl}:${part.meshVersion}`;
+            const entry = await fetchGeometry(part.meshUrl, cacheKey);
+            return { part, cacheKey, entry };
+          })
+        );
+        if (cancelled) return;
+
+        for (const { part, cacheKey, entry } of entries) {
+          if (partInstancesRef.current.has(part.id)) continue;
+
+          const pivot = new THREE.Group();
+          const baseColor = part.filamentColor || filamentColorRef.current || '#00A7D9';
+          const material = new THREE.MeshStandardMaterial({
+            color: new THREE.Color(baseColor),
+            roughness: 0.38,
+            metalness: 0.06,
+          });
+          const mesh = new THREE.Mesh(entry.geometry, material);
+          mesh.position.copy(entry.meshCenterOffset);
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          pivot.add(mesh);
+          partsGroup.add(pivot);
+
+          partInstancesRef.current.set(part.id, {
+            partId: part.id,
+            cacheKey,
+            pivot,
+            mesh,
+            material,
+            meshCenterOffset: entry.meshCenterOffset.clone(),
+            boundsVerts: entry.boundsVerts,
+            baseColor,
+            latestBox: null,
+          });
+        }
 
         setLoadedMeshSeq((s) => s + 1);
-        syncPivotTransform(transformRef.current);
+        syncAllPartTransforms();
         configureGizmoForTool(activeToolRef.current);
         requestShadowUpdateRef.current();
       } catch (err) {
@@ -1205,43 +1552,61 @@ export function BuildPlate3D({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, meshVersion]);
+  }, [jobId, partsLoadKey]);
+
+  // Reset LayOnFaceOverlay and reattach gizmos when selected part changes
+  useEffect(() => {
+    layOverlayRef.current?.dispose();
+    layBuiltKeyRef.current = null;
+    setFacetCount(0);
+    setBuildingLayOverlay(false);
+    recomputePlateBoundsAndHighlights();
+    configureGizmoForTool(activeToolRef.current);
+    requestRenderRef.current();
+  }, [selectedPartId, loadedMeshSeq, configureGizmoForTool, recomputePlateBoundsAndHighlights]);
 
   // Lazily build LayOnFaceOverlay ONLY when user activates the 'snap' (F) tool
   useEffect(() => {
-    const mesh = meshRef.current;
     const layOverlay = layOverlayRef.current;
+    const selPart = selectedPartRef.current;
+    const selInst = selectedPartId !== null ? partInstancesRef.current.get(selectedPartId) : undefined;
     if (
       workspaceMode !== 'prepare' ||
       activeTool !== 'snap' ||
       !jobId ||
-      !mesh ||
+      selectedPartId === null ||
+      !selPart ||
+      !selInst ||
       !layOverlay
     ) {
       setBuildingLayOverlay(false);
       return;
     }
 
-    const meshKey = `${jobId}:${meshVersion}:${loadedMeshSeq}`;
+    const meshKey = `${selectedPartId}:${selPart.meshUrl}:${selPart.meshVersion}:${loadedMeshSeq}`;
     if (layBuiltKeyRef.current === meshKey) {
       return;
     }
 
     let cancelled = false;
-    const posAttr = mesh.geometry.getAttribute('position');
+    const posAttr = selInst.mesh.geometry.getAttribute('position');
     const isHeavy = Boolean(posAttr && posAttr.count > 40000);
     if (isHeavy) {
       setBuildingLayOverlay(true);
     }
 
     const runBuild = () => {
-      if (cancelled || !meshRef.current || !layOverlayRef.current) return;
+      if (cancelled || !layOverlayRef.current) return;
+      const curInst = partInstancesRef.current.get(selectedPartId);
+      const curPart = selectedPartRef.current;
+      if (!curInst || !curPart || curPart.id !== selectedPartId) return;
+
       layOverlayRef.current.buildFromGeometry(
-        meshRef.current.geometry,
-        meshCenterOffsetRef.current,
-        transformRef.current.scale
+        curInst.mesh.geometry,
+        curInst.meshCenterOffset,
+        curPart.transform.scale
       );
-      lastBuiltScaleRef.current = transformRef.current.scale;
+      lastBuiltScaleRef.current = curPart.transform.scale;
       layBuiltKeyRef.current = meshKey;
       setFacetCount(layOverlayRef.current.facetCount);
       setBuildingLayOverlay(false);
@@ -1262,33 +1627,36 @@ export function BuildPlate3D({
     return () => {
       cancelled = true;
     };
-  }, [activeTool, workspaceMode, jobId, meshVersion, loadedMeshSeq, configureGizmoForTool]);
+  }, [
+    activeTool,
+    workspaceMode,
+    jobId,
+    selectedPartId,
+    selectedPart?.meshUrl,
+    selectedPart?.meshVersion,
+    loadedMeshSeq,
+    configureGizmoForTool,
+  ]);
 
-  useEffect(() => {
-    const mesh = meshRef.current;
-    if (!mesh) return;
-    const mat = mesh.material as THREE.MeshStandardMaterial;
-    mat.color.set(filamentColor || '#00A7D9');
-    requestRenderRef.current();
-  }, [filamentColor]);
-
+  const selectedScale = selectedPart?.transform.scale ?? 1.0;
   useEffect(() => {
     if (
-      meshRef.current &&
+      selectedPartId !== null &&
+      partInstancesRef.current.has(selectedPartId) &&
       layOverlayRef.current &&
       layBuiltKeyRef.current !== null &&
-      Math.abs(transform.scale - lastBuiltScaleRef.current) > 1e-4
+      Math.abs(selectedScale - lastBuiltScaleRef.current) > 1e-4
     ) {
-      layOverlayRef.current.rebuildForScale(transform.scale);
-      lastBuiltScaleRef.current = transform.scale;
+      layOverlayRef.current.rebuildForScale(selectedScale);
+      lastBuiltScaleRef.current = selectedScale;
       setFacetCount(layOverlayRef.current.facetCount);
       requestRenderRef.current();
     }
-  }, [transform.scale]);
+  }, [selectedPartId, selectedScale]);
 
   useEffect(() => {
-    syncPivotTransform(transform);
-  }, [transform, syncPivotTransform]);
+    syncAllPartTransforms();
+  }, [parts, filamentColor, syncAllPartTransforms]);
 
   useEffect(() => {
     configureGizmoForTool(activeTool);
@@ -1317,8 +1685,8 @@ export function BuildPlate3D({
   // Sync workspace mode visibility & interaction state
   useEffect(() => {
     const isPrepare = workspaceMode === 'prepare';
-    if (pivotGroupRef.current) {
-      pivotGroupRef.current.visible = isPrepare;
+    if (partsGroupRef.current) {
+      partsGroupRef.current.visible = isPrepare;
     }
     if (gcodePreviewRef.current) {
       gcodePreviewRef.current.group.visible = !isPrepare;
@@ -1366,11 +1734,12 @@ export function BuildPlate3D({
       try {
         const gcodeText = await api.fetchJobGcodeText(jobId);
         if (cancelled) return;
+        const singlePart = partsRef.current.length === 1 ? partsRef.current[0] : null;
         const parsed = parseGcode(gcodeText, {
           bedX: bedDimsRef.current.bedX,
           bedY: bedDimsRef.current.bedY,
-          posX: transformRef.current.posX,
-          posY: transformRef.current.posY,
+          posX: singlePart ? singlePart.transform.posX : 0,
+          posY: singlePart ? singlePart.transform.posY : 0,
         });
         if (cancelled) return;
 
@@ -1380,8 +1749,8 @@ export function BuildPlate3D({
           const lastMoveCount = parsed.layers[lastIdx].moveCount;
           setCurrentLayer(parsed.layerCount);
           setCurrentMove(lastMoveCount);
-          gcodePreviewRef.current?.load(parsed, filamentColor);
-          gcodePreviewRef.current?.setColorMode(colorMode, filamentColor);
+          gcodePreviewRef.current?.load(parsed, filamentColor, extruderColors);
+          gcodePreviewRef.current?.setColorMode(colorMode, filamentColor, extruderColors);
           gcodePreviewRef.current?.setVisibleFeatures(hiddenFeatures, showTravels);
           gcodePreviewRef.current?.setRange(lastIdx, lastMoveCount, false);
           onPreviewStateChangeRef.current?.({
@@ -1429,11 +1798,11 @@ export function BuildPlate3D({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId, sliceVersion]);
 
-  // Sync preview color mode & filament color
+  // Sync preview color mode, filament color, & multicolor extruder palette
   useEffect(() => {
-    gcodePreviewRef.current?.setColorMode(colorMode, filamentColor);
+    gcodePreviewRef.current?.setColorMode(colorMode, filamentColor, extruderColors);
     requestRenderRef.current();
-  }, [colorMode, filamentColor]);
+  }, [colorMode, filamentColor, extruderColors]);
 
   // Sync hidden feature toggles & travel visibility
   useEffect(() => {
@@ -1553,6 +1922,17 @@ export function BuildPlate3D({
       if (!jobId) return;
 
       const key = ev.key.toLowerCase();
+      const curSel = selectedPartRef.current;
+
+      if (key === 'a' && onArrange && partsRef.current.length > 0) {
+        ev.preventDefault();
+        setActiveTool('arrange');
+        setOverlayOpen(true);
+        return;
+      }
+
+      if (!curSel) return;
+
       if (key === 'm') {
         ev.preventDefault();
         setActiveTool('move');
@@ -1569,35 +1949,40 @@ export function BuildPlate3D({
         ev.preventDefault();
         setActiveTool('snap');
         setOverlayOpen(true);
+      } else if (key === 'c' && onClonePart) {
+        ev.preventDefault();
+        setActiveTool('clone');
+        setOverlayOpen(true);
+      } else if ((ev.key === 'Delete' || ev.key === 'Backspace') && onDeletePart) {
+        ev.preventDefault();
+        onDeletePart(curSel.id);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [jobId, parsedGcode, currentLayer, currentMove]);
+  }, [jobId, parsedGcode, currentLayer, currentMove, onArrange, onClonePart, onDeletePart]);
 
+  const selTr = selectedPart?.transform;
   const eulerDeg = useMemo(() => {
-    const q = new THREE.Quaternion(
-      transform.quatX,
-      transform.quatY,
-      transform.quatZ,
-      transform.quatW
-    ).normalize();
+    if (!selTr) return { x: 0, y: 0, z: 0 };
+    const q = new THREE.Quaternion(selTr.quatX, selTr.quatY, selTr.quatZ, selTr.quatW).normalize();
     const e = new THREE.Euler().setFromQuaternion(q, 'XYZ');
     return {
       x: Math.round(e.x * RAD2DEG),
       y: Math.round(e.y * RAD2DEG),
       z: Math.round(e.z * RAD2DEG),
     };
-  }, [transform.quatX, transform.quatY, transform.quatZ, transform.quatW]);
+  }, [selTr?.quatX, selTr?.quatY, selTr?.quatZ, selTr?.quatW]);
 
   const setEulerAxis = (axis: 'x' | 'y' | 'z', deg: number) => {
+    if (!selectedPart) return;
     const clampedDeg = Math.max(-180, Math.min(180, deg));
     const next = { ...eulerDeg, [axis]: clampedDeg };
     const e = new THREE.Euler(next.x * DEG2RAD, next.y * DEG2RAD, next.z * DEG2RAD, 'XYZ');
     const q = new THREE.Quaternion().setFromEuler(e).normalize();
-    onTransformChange({
-      ...transform,
+    onPartTransformChange(selectedPart.id, {
+      ...selectedPart.transform,
       quatX: q.x,
       quatY: q.y,
       quatZ: q.z,
@@ -1606,11 +1991,12 @@ export function BuildPlate3D({
   };
 
   const rotateBy90 = (axis: 'x' | 'y' | 'z', sign: 1 | -1) => {
+    if (!selectedPart) return;
     const cur = new THREE.Quaternion(
-      transform.quatX,
-      transform.quatY,
-      transform.quatZ,
-      transform.quatW
+      selectedPart.transform.quatX,
+      selectedPart.transform.quatY,
+      selectedPart.transform.quatZ,
+      selectedPart.transform.quatW
     ).normalize();
     const vec =
       axis === 'x'
@@ -1620,8 +2006,8 @@ export function BuildPlate3D({
           : new THREE.Vector3(0, 0, 1);
     const delta = new THREE.Quaternion().setFromAxisAngle(vec, sign * (Math.PI / 2));
     const next = delta.multiply(cur).normalize();
-    onTransformChange({
-      ...transform,
+    onPartTransformChange(selectedPart.id, {
+      ...selectedPart.transform,
       quatX: next.x,
       quatY: next.y,
       quatZ: next.z,
@@ -1630,8 +2016,9 @@ export function BuildPlate3D({
   };
 
   const handleResetRotation = () => {
-    onTransformChange({
-      ...transform,
+    if (!selectedPart) return;
+    onPartTransformChange(selectedPart.id, {
+      ...selectedPart.transform,
       quatX: 0,
       quatY: 0,
       quatZ: 0,
@@ -1640,15 +2027,20 @@ export function BuildPlate3D({
   };
 
   const handleAxisMmChange = (axis: 'x' | 'y' | 'z', targetMm: number) => {
+    if (!selectedPart) return;
     const currentAxisMm =
-      axis === 'x' ? bounds.widthMm : axis === 'y' ? bounds.depthMm : bounds.heightMm;
+      axis === 'x'
+        ? selectedBounds.widthMm
+        : axis === 'y'
+          ? selectedBounds.depthMm
+          : selectedBounds.heightMm;
     if (currentAxisMm <= 0 || targetMm <= 0) return;
     const nextScale = Math.max(
       MIN_SCALE,
-      Math.min(MAX_SCALE, transform.scale * (targetMm / currentAxisMm))
+      Math.min(MAX_SCALE, selectedPart.transform.scale * (targetMm / currentAxisMm))
     );
-    onTransformChange({
-      ...transform,
+    onPartTransformChange(selectedPart.id, {
+      ...selectedPart.transform,
       scale: Number(nextScale.toFixed(4)),
     });
   };
@@ -1662,7 +2054,8 @@ export function BuildPlate3D({
   };
 
   const handleCenter = () => {
-    onTransformChange({ ...transform, posX: 0, posY: 0 });
+    if (!selectedPart) return;
+    onPartTransformChange(selectedPart.id, { ...selectedPart.transform, posX: 0, posY: 0 });
   };
 
   const selectTool = (mode: ToolMode) => {
@@ -1675,17 +2068,17 @@ export function BuildPlate3D({
   };
 
   const handleCanvasDragOver = (e: React.DragEvent) => {
-    if (!onDropFile || workspaceMode !== 'prepare') return;
+    if (!onDropFiles || workspaceMode !== 'prepare') return;
     e.preventDefault();
     setDragOverCanvas(true);
   };
 
   const handleCanvasDrop = (e: React.DragEvent) => {
-    if (!onDropFile || workspaceMode !== 'prepare') return;
+    if (!onDropFiles || workspaceMode !== 'prepare') return;
     e.preventDefault();
     setDragOverCanvas(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) onDropFile(file);
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length > 0) onDropFiles(files);
   };
 
   const handleSelectLayer = (nextLayer: number) => {
@@ -1751,17 +2144,20 @@ export function BuildPlate3D({
       ? parsedGcode.layers[Math.max(0, Math.min(parsedGcode.layerCount - 1, currentLayer - 1))]
       : null;
   const activeLayerMoveCount = activeLayerMeta?.moveCount ?? 0;
+  const readoutBounds = selectedBounds.widthMm > 0 ? selectedBounds : plateBounds;
 
   return (
     <div
       data-min-z={minZMm.toFixed(3)}
       data-facet-count={facetCount}
       data-workspace-mode={workspaceMode}
+      data-out-of-bounds-count={outOfBoundsPartIds.length}
+      data-overlap-count={overlappingPartIds.length}
       onDragOver={handleCanvasDragOver}
       onDragLeave={() => setDragOverCanvas(false)}
       onDrop={handleCanvasDrop}
       className={`flex h-full w-full min-h-[280px] flex-col overflow-hidden bg-[#ECEEF2] dark:bg-[#111317] md:min-h-[420px] ${
-        workspaceMode === 'prepare' && bounds.outOfBounds
+        workspaceMode === 'prepare' && plateBounds.outOfBounds
           ? 'ring-2 ring-inset ring-rose-500/70'
           : ''
       }`}
@@ -1822,9 +2218,9 @@ export function BuildPlate3D({
 
         {/* Right Readout & Reset Camera */}
         <div className="flex items-center gap-2">
-          {workspaceMode === 'prepare' && jobId && bounds.widthMm > 0 && (
+          {workspaceMode === 'prepare' && jobId && readoutBounds.widthMm > 0 && (
             <div className="hidden rounded-lg border border-black/[0.08] bg-[#F6F7F9] px-2.5 py-1 font-mono text-xs tabular-nums text-[#111318] dark:border-white/[0.09] dark:bg-[#0D0E11] dark:text-[#F4F5F7] md:block">
-              {bounds.widthMm.toFixed(1)} × {bounds.depthMm.toFixed(1)} × {bounds.heightMm.toFixed(1)} mm
+              {readoutBounds.widthMm.toFixed(1)} × {readoutBounds.depthMm.toFixed(1)} × {readoutBounds.heightMm.toFixed(1)} mm
             </div>
           )}
           {workspaceMode === 'preview' && parsedGcode && parsedGcode.layerCount > 0 && activeLayerMeta && (
@@ -1865,7 +2261,7 @@ export function BuildPlate3D({
             )}
 
             {/* Calm Empty Viewport State */}
-            {!jobId && !loadingMesh && (
+            {(!jobId || parts.length === 0) && !loadingMesh && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
                 <div className="max-w-xs rounded-2xl border border-black/[0.08] bg-white/95 p-6 text-center shadow-sm dark:border-white/[0.09] dark:bg-[#15171C]/95">
                   <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-[#EFEFF3] text-[#5B616E] dark:bg-[#1D2027] dark:text-[#9399A6]">
@@ -1896,135 +2292,254 @@ export function BuildPlate3D({
               </div>
             )}
 
-            {/* Out of bounds alert */}
-            {bounds.outOfBounds && (
-              <div className="pointer-events-none absolute bottom-4 left-4 right-4 z-20 flex justify-center">
-                <div className="inline-flex items-center gap-2 rounded-full bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-md">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  <span>{t.workspace.outOfBoundsBanner}</span>
-                </div>
+            {/* Out-of-bounds & Overlap Banners */}
+            {(plateBounds.outOfBounds || overlappingPartIds.length > 0) && (
+              <div className="pointer-events-none absolute bottom-4 left-4 right-4 z-20 flex flex-col items-center gap-2">
+                {plateBounds.outOfBounds && (
+                  <div className="inline-flex items-center gap-2 rounded-full bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-md">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t.workspace.outOfBoundsBanner}</span>
+                  </div>
+                )}
+                {overlappingPartIds.length > 0 && (
+                  <div className="pointer-events-auto inline-flex items-center gap-2.5 rounded-full border border-amber-500/40 bg-amber-50/95 px-3.5 py-1.5 text-xs font-medium text-amber-900 shadow-md backdrop-blur-md dark:border-amber-400/30 dark:bg-amber-950/90 dark:text-amber-200">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>{t.workspace.overlapWarningBanner}</span>
+                    {onArrange && (
+                      <button
+                        type="button"
+                        disabled={arranging}
+                        onClick={() =>
+                          onArrange({ spacingMm: arrangeSpacing, allowRotation: arrangeAllowRotation })
+                        }
+                        className="rounded-full bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-45"
+                      >
+                        {arranging ? t.workspace.toolbar.arranging : t.workspace.overlapArrangeBtn}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
             {/* Top-Center OrcaSlicer Floating Toolbar + Anchored Contextual Popover */}
-            {jobId && !isMobileViewport && (
-              <div className="pointer-events-none absolute left-1/2 top-4 z-10 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 flex-col items-center gap-2">
+            {jobId && parts.length > 0 && !isMobileViewport && (
+              <div className="pointer-events-none absolute inset-x-3 top-4 z-10 flex flex-col items-center gap-2">
           {/* Primary Toolbar */}
-          <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-0.5 whitespace-nowrap rounded-full border border-black/[0.08] bg-white/90 p-1 shadow-lg backdrop-blur-md dark:border-white/[0.1] dark:bg-[#15171C]/90">
-            <button
-              type="button"
-              onClick={() => selectTool('move')}
-              title={`${t.workspace.toolbar.move} (M)`}
-              className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                activeTool === 'move'
-                  ? 'bg-[#00A7D9] text-white'
-                  : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
-              }`}
-            >
-              <Move className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden sm:inline">{t.workspace.toolbar.move}</span>
-              <span
-                className={`hidden font-mono text-[10px] md:inline ${
-                  activeTool === 'move' ? 'text-white/80' : 'opacity-55'
-                }`}
-              >
-                M
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => selectTool('rotate')}
-              title={`${t.workspace.toolbar.rotate} (R)`}
-              className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                activeTool === 'rotate'
-                  ? 'bg-[#00A7D9] text-white'
-                  : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
-              }`}
-            >
-              <RotateCw className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden sm:inline">{t.workspace.toolbar.rotate}</span>
-              <span
-                className={`hidden font-mono text-[10px] md:inline ${
-                  activeTool === 'rotate' ? 'text-white/80' : 'opacity-55'
-                }`}
-              >
-                R
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => selectTool('scale')}
-              title={`${t.workspace.toolbar.scale} (S)`}
-              className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                activeTool === 'scale'
-                  ? 'bg-[#00A7D9] text-white'
-                  : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
-              }`}
-            >
-              <Maximize2 className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden sm:inline">{t.workspace.toolbar.scale}</span>
-              <span
-                className={`hidden font-mono text-[10px] md:inline ${
-                  activeTool === 'scale' ? 'text-white/80' : 'opacity-55'
-                }`}
-              >
-                S
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => selectTool('snap')}
-              title={`${t.workspace.toolbar.snapFace} (F)`}
-              className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                activeTool === 'snap'
-                  ? 'bg-[#00A7D9] text-white'
-                  : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
-              }`}
-            >
-              <Magnet className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden sm:inline">{t.workspace.toolbar.snapFace}</span>
-              <span
-                className={`hidden font-mono text-[10px] md:inline ${
-                  activeTool === 'snap' ? 'text-white/80' : 'opacity-55'
-                }`}
-              >
-                F
-              </span>
-            </button>
-
-            <div className="mx-1 hidden h-4 w-px bg-black/[0.1] dark:bg-white/[0.12] sm:block" />
-
-            <button
-              type="button"
-              onClick={handleCenter}
-              title={t.workspace.toolbar.center}
-              className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-[#5B616E] transition-colors hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]"
-            >
-              <Crosshair className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden lg:inline">{t.workspace.toolbar.center}</span>
-            </button>
-
-            {onReorient && (
+          <div
+            role="toolbar"
+            aria-label={t.workspace.tabs.prepare}
+            className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-0.5 rounded-2xl border border-black/[0.08] bg-white/90 p-1 shadow-lg backdrop-blur-md dark:border-white/[0.1] dark:bg-[#15171C]/90"
+          >
+            <div role="group" aria-label={t.workspace.tabs.prepare} className="flex items-center gap-0.5">
               <button
                 type="button"
-                onClick={onReorient}
-                disabled={reorienting}
-                title={t.workspace.toolbar.reorient}
+                disabled={!selectedPart}
+                aria-pressed={activeTool === 'move'}
+                onClick={() => selectTool('move')}
+                title={`${t.workspace.toolbar.move} (M)`}
+                className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+                  activeTool === 'move' && selectedPart
+                    ? 'bg-[#00A7D9] text-white'
+                    : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
+                }`}
+              >
+                <Move className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">{t.workspace.toolbar.move}</span>
+                <span
+                  className={`hidden font-mono text-[10px] md:inline ${
+                    activeTool === 'move' && selectedPart ? 'text-white/80' : 'opacity-55'
+                  }`}
+                >
+                  M
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!selectedPart}
+                aria-pressed={activeTool === 'rotate'}
+                onClick={() => selectTool('rotate')}
+                title={`${t.workspace.toolbar.rotate} (R)`}
+                className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+                  activeTool === 'rotate' && selectedPart
+                    ? 'bg-[#00A7D9] text-white'
+                    : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
+                }`}
+              >
+                <RotateCw className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">{t.workspace.toolbar.rotate}</span>
+                <span
+                  className={`hidden font-mono text-[10px] md:inline ${
+                    activeTool === 'rotate' && selectedPart ? 'text-white/80' : 'opacity-55'
+                  }`}
+                >
+                  R
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!selectedPart}
+                aria-pressed={activeTool === 'scale'}
+                onClick={() => selectTool('scale')}
+                title={`${t.workspace.toolbar.scale} (S)`}
+                className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+                  activeTool === 'scale' && selectedPart
+                    ? 'bg-[#00A7D9] text-white'
+                    : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
+                }`}
+              >
+                <Maximize2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">{t.workspace.toolbar.scale}</span>
+                <span
+                  className={`hidden font-mono text-[10px] md:inline ${
+                    activeTool === 'scale' && selectedPart ? 'text-white/80' : 'opacity-55'
+                  }`}
+                >
+                  S
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!selectedPart}
+                aria-pressed={activeTool === 'snap'}
+                onClick={() => selectTool('snap')}
+                title={`${t.workspace.toolbar.snapFace} (F)`}
+                className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+                  activeTool === 'snap' && selectedPart
+                    ? 'bg-[#00A7D9] text-white'
+                    : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
+                }`}
+              >
+                <Magnet className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">{t.workspace.toolbar.snapFace}</span>
+                <span
+                  className={`hidden font-mono text-[10px] md:inline ${
+                    activeTool === 'snap' && selectedPart ? 'text-white/80' : 'opacity-55'
+                  }`}
+                >
+                  F
+                </span>
+              </button>
+            </div>
+
+            <span
+              role="separator"
+              aria-orientation="vertical"
+              className="mx-1 hidden h-4 w-px bg-black/[0.1] dark:bg-white/[0.12] sm:block"
+            />
+
+            <div role="group" aria-label={t.workspace.toolbar.center} className="flex items-center gap-0.5">
+              <button
+                type="button"
+                disabled={!selectedPart}
+                onClick={handleCenter}
+                title={t.workspace.toolbar.center}
                 className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-[#5B616E] transition-colors hover:bg-black/[0.05] hover:text-[#111318] disabled:opacity-45 dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]"
               >
-                <Compass className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden lg:inline">{t.workspace.toolbar.reorient}</span>
+                <Crosshair className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden lg:inline">{t.workspace.toolbar.center}</span>
               </button>
+
+              {onReorientPart && (
+                <button
+                  type="button"
+                  onClick={() => selectedPart && onReorientPart(selectedPart.id)}
+                  disabled={!selectedPart || reorienting}
+                  title={t.workspace.toolbar.reorient}
+                  className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-[#5B616E] transition-colors hover:bg-black/[0.05] hover:text-[#111318] disabled:opacity-45 dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]"
+                >
+                  <Compass className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden lg:inline">{t.workspace.toolbar.reorient}</span>
+                </button>
+              )}
+            </div>
+
+            {(onArrange || onClonePart || onDeletePart) && (
+              <>
+                <span
+                  role="separator"
+                  aria-orientation="vertical"
+                  className="mx-1 hidden h-4 w-px bg-black/[0.1] dark:bg-white/[0.12] sm:block"
+                />
+
+                <div role="group" aria-label={t.workspace.toolbar.arrange} className="flex items-center gap-0.5">
+                  {onArrange && (
+                    <button
+                      type="button"
+                      disabled={arranging || parts.length === 0}
+                      aria-pressed={activeTool === 'arrange' && overlayOpen}
+                      onClick={() => selectTool('arrange')}
+                      title={`${t.workspace.toolbar.arrange} (A)`}
+                      className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+                        activeTool === 'arrange' && overlayOpen
+                          ? 'bg-[#00A7D9] text-white'
+                          : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
+                      }`}
+                    >
+                      <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
+                      <span className="hidden sm:inline">{t.workspace.toolbar.arrange}</span>
+                      <span
+                        className={`hidden font-mono text-[10px] md:inline ${
+                          activeTool === 'arrange' && overlayOpen ? 'text-white/80' : 'opacity-55'
+                        }`}
+                      >
+                        A
+                      </span>
+                    </button>
+                  )}
+
+                  {onClonePart && (
+                    <button
+                      type="button"
+                      disabled={!selectedPart || cloning}
+                      aria-pressed={activeTool === 'clone' && overlayOpen && Boolean(selectedPart)}
+                      onClick={() => selectTool('clone')}
+                      title={`${t.workspace.toolbar.clone} (C)`}
+                      className={`flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+                        activeTool === 'clone' && overlayOpen && selectedPart
+                          ? 'bg-[#00A7D9] text-white'
+                          : 'text-[#5B616E] hover:bg-black/[0.05] hover:text-[#111318] dark:text-[#9399A6] dark:hover:bg-white/[0.07] dark:hover:text-[#F4F5F7]'
+                      }`}
+                    >
+                      <Copy className="h-3.5 w-3.5 shrink-0" />
+                      <span className="hidden sm:inline">{t.workspace.toolbar.clone}</span>
+                      <span
+                        className={`hidden font-mono text-[10px] md:inline ${
+                          activeTool === 'clone' && overlayOpen && selectedPart ? 'text-white/80' : 'opacity-55'
+                        }`}
+                      >
+                        C
+                      </span>
+                    </button>
+                  )}
+
+                  {onDeletePart && (
+                    <button
+                      type="button"
+                      disabled={!selectedPart}
+                      onClick={() => selectedPart && onDeletePart(selectedPart.id)}
+                      title={`${t.workspace.toolbar.deletePart} (Del)`}
+                      aria-label={t.workspace.toolbar.deletePart}
+                      className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/10 disabled:opacity-45 dark:text-rose-400 dark:hover:bg-rose-500/15"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="hidden xl:inline">{t.workspace.toolbar.deletePart}</span>
+                    </button>
+                  )}
+                </div>
+              </>
             )}
           </div>
 
           {/* Anchored Floating Contextual Overlay */}
-          {overlayOpen && activeTool !== null && (
+          {overlayOpen &&
+            activeTool !== null &&
+            (activeTool === 'arrange' || selectedPart !== null) && (
             <div className="pointer-events-auto w-max max-w-[92vw] rounded-2xl border border-black/[0.08] bg-white/90 px-3.5 py-2.5 shadow-lg backdrop-blur-md dark:border-white/[0.1] dark:bg-[#15171C]/90">
-              {activeTool === 'move' && (
+              {activeTool === 'move' && selectedPart && (
                 <div className="flex flex-wrap items-center gap-2.5">
                   <div className="flex items-center gap-1.5 rounded-xl bg-black/[0.04] px-2.5 py-1 dark:bg-white/[0.05]">
                     <span className="h-2 w-2 rounded-full bg-rose-500" />
@@ -2032,11 +2547,16 @@ export function BuildPlate3D({
                       {t.workspace.toolbar.posX}
                     </span>
                     <NumericInput
-                      value={transform.posX}
+                      value={selectedPart.transform.posX}
                       step={1}
                       decimals={1}
                       ariaLabel="Move X (mm)"
-                      onCommit={(nextX) => onTransformChange({ ...transform, posX: nextX })}
+                      onCommit={(nextX) =>
+                        onPartTransformChange(selectedPart.id, {
+                          ...selectedPart.transform,
+                          posX: nextX,
+                        })
+                      }
                       className="no-spinner w-16 bg-transparent text-right font-mono text-xs tabular-nums text-[#111318] focus:outline-none dark:text-[#F4F5F7]"
                     />
                     <span className="text-[11px] text-[#5B616E] dark:text-[#9399A6]">mm</span>
@@ -2048,11 +2568,16 @@ export function BuildPlate3D({
                       {t.workspace.toolbar.posY}
                     </span>
                     <NumericInput
-                      value={transform.posY}
+                      value={selectedPart.transform.posY}
                       step={1}
                       decimals={1}
                       ariaLabel="Move Y (mm)"
-                      onCommit={(nextY) => onTransformChange({ ...transform, posY: nextY })}
+                      onCommit={(nextY) =>
+                        onPartTransformChange(selectedPart.id, {
+                          ...selectedPart.transform,
+                          posY: nextY,
+                        })
+                      }
                       className="no-spinner w-16 bg-transparent text-right font-mono text-xs tabular-nums text-[#111318] focus:outline-none dark:text-[#F4F5F7]"
                     />
                     <span className="text-[11px] text-[#5B616E] dark:text-[#9399A6]">mm</span>
@@ -2083,7 +2608,7 @@ export function BuildPlate3D({
                 </div>
               )}
 
-              {activeTool === 'rotate' && (
+              {activeTool === 'rotate' && selectedPart && (
                 <div className="w-[min(460px,84vw)] space-y-2.5">
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                     {(['x', 'y', 'z'] as const).map((axis) => {
@@ -2177,7 +2702,7 @@ export function BuildPlate3D({
                 </div>
               )}
 
-              {activeTool === 'scale' && (
+              {activeTool === 'scale' && selectedPart && (
                 <div className="w-[min(430px,84vw)] space-y-2.5">
                   {/* Top Row: Global Scale % */}
                   <div className="flex flex-wrap items-center gap-2.5">
@@ -2189,26 +2714,29 @@ export function BuildPlate3D({
                       min={10}
                       max={400}
                       step={1}
-                      value={Math.round(transform.scale * 100)}
+                      value={Math.round(selectedPart.transform.scale * 100)}
                       onChange={(e) =>
-                        onTransformChange({
-                          ...transform,
-                          scale: Math.max(MIN_SCALE, Math.min(MAX_SCALE, Number(e.target.value) / 100)),
+                        onPartTransformChange(selectedPart.id, {
+                          ...selectedPart.transform,
+                          scale: Math.max(
+                            MIN_SCALE,
+                            Math.min(MAX_SCALE, Number(e.target.value) / 100)
+                          ),
                         })
                       }
                       className="min-w-[110px] flex-1"
                     />
                     <div className="flex items-center gap-1 rounded-xl bg-black/[0.04] px-2 py-1 dark:bg-white/[0.05]">
                       <NumericInput
-                        value={Math.round(transform.scale * 100)}
+                        value={Math.round(selectedPart.transform.scale * 100)}
                         min={10}
                         max={400}
                         step={1}
                         decimals={0}
                         ariaLabel="Scale percentage"
                         onCommit={(pct) =>
-                          onTransformChange({
-                            ...transform,
+                          onPartTransformChange(selectedPart.id, {
+                            ...selectedPart.transform,
                             scale: Math.max(MIN_SCALE, Math.min(MAX_SCALE, pct / 100)),
                           })
                         }
@@ -2220,7 +2748,12 @@ export function BuildPlate3D({
                     </div>
                     <button
                       type="button"
-                      onClick={() => onTransformChange({ ...transform, scale: 1.0 })}
+                      onClick={() =>
+                        onPartTransformChange(selectedPart.id, {
+                          ...selectedPart.transform,
+                          scale: 1.0,
+                        })
+                      }
                       className="btn-secondary px-2 py-1 font-mono text-[11px]"
                     >
                       100%
@@ -2240,7 +2773,7 @@ export function BuildPlate3D({
                       </span>
                       <div className="flex items-center gap-0.5">
                         <NumericInput
-                          value={bounds.widthMm}
+                          value={selectedBounds.widthMm}
                           min={0.5}
                           step={1}
                           decimals={1}
@@ -2259,7 +2792,7 @@ export function BuildPlate3D({
                       </span>
                       <div className="flex items-center gap-0.5">
                         <NumericInput
-                          value={bounds.depthMm}
+                          value={selectedBounds.depthMm}
                           min={0.5}
                           step={1}
                           decimals={1}
@@ -2278,7 +2811,7 @@ export function BuildPlate3D({
                       </span>
                       <div className="flex items-center gap-0.5">
                         <NumericInput
-                          value={bounds.heightMm}
+                          value={selectedBounds.heightMm}
                           min={0.5}
                           step={1}
                           decimals={1}
@@ -2293,7 +2826,7 @@ export function BuildPlate3D({
                 </div>
               )}
 
-              {activeTool === 'snap' && (
+              {activeTool === 'snap' && selectedPart && (
                 <div className="flex flex-wrap items-center gap-3 text-xs font-medium text-[#111318] dark:text-[#F4F5F7]">
                   <div className="flex items-center gap-2">
                     {buildingLayOverlay ? (
@@ -2310,10 +2843,10 @@ export function BuildPlate3D({
                       </>
                     )}
                   </div>
-                  {onReorient && (
+                  {onReorientPart && (
                     <button
                       type="button"
-                      onClick={onReorient}
+                      onClick={() => onReorientPart(selectedPart.id)}
                       disabled={reorienting}
                       className="btn-secondary px-2.5 py-1 text-xs"
                     >
@@ -2321,6 +2854,101 @@ export function BuildPlate3D({
                       <span>{t.workspace.toolbar.reorient}</span>
                     </button>
                   )}
+                </div>
+              )}
+
+              {activeTool === 'arrange' && onArrange && (
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <span className="font-semibold text-[#111318] dark:text-[#F4F5F7]">
+                    {t.workspace.toolbar.arrangeTitle}
+                  </span>
+                  <label className="flex items-center gap-1.5 rounded-xl bg-black/[0.04] px-2.5 py-1 dark:bg-white/[0.05]">
+                    <span className="text-[#5B616E] dark:text-[#9399A6]">
+                      {t.workspace.toolbar.arrangeSpacing}
+                    </span>
+                    <NumericInput
+                      value={arrangeSpacing}
+                      min={0}
+                      max={50}
+                      step={1}
+                      decimals={0}
+                      ariaLabel={t.workspace.toolbar.arrangeSpacing}
+                      onCommit={(v) => setArrangeSpacing(Math.max(0, Math.min(50, v)))}
+                      className="no-spinner w-11 bg-transparent text-right font-mono text-xs tabular-nums text-[#111318] focus:outline-none dark:text-[#F4F5F7]"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[#111318] dark:text-[#F4F5F7]">
+                    <input
+                      type="checkbox"
+                      checked={arrangeAllowRotation}
+                      onChange={(e) => setArrangeAllowRotation(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded"
+                    />
+                    <span>{t.workspace.toolbar.arrangeAllowRotation}</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={arranging || parts.length === 0}
+                    onClick={() =>
+                      onArrange({ spacingMm: arrangeSpacing, allowRotation: arrangeAllowRotation })
+                    }
+                    className="btn-primary px-3 py-1 text-xs"
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                    <span>
+                      {arranging ? t.workspace.toolbar.arranging : t.workspace.toolbar.arrangeBtn}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {activeTool === 'clone' && selectedPart && onClonePart && (
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                  <span className="font-semibold text-[#111318] dark:text-[#F4F5F7]">
+                    {t.workspace.toolbar.cloneTitle}
+                  </span>
+                  <label className="flex items-center gap-1.5 rounded-xl bg-black/[0.04] px-2.5 py-1 dark:bg-white/[0.05]">
+                    <span className="text-[#5B616E] dark:text-[#9399A6]">
+                      {t.workspace.toolbar.cloneCount}
+                    </span>
+                    <NumericInput
+                      value={cloneCount}
+                      min={1}
+                      max={20}
+                      step={1}
+                      decimals={0}
+                      ariaLabel={t.workspace.toolbar.cloneCount}
+                      onCommit={(v) => setCloneCount(Math.max(1, Math.min(20, Math.round(v))))}
+                      className="no-spinner w-10 bg-transparent text-right font-mono text-xs tabular-nums text-[#111318] focus:outline-none dark:text-[#F4F5F7]"
+                    />
+                  </label>
+                  <div className="flex items-center gap-1">
+                    {([1, 2, 4] as const).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setCloneCount(preset)}
+                        className={`rounded-lg px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                          cloneCount === preset
+                            ? 'bg-[#00A7D9]/15 text-[#007BA3] dark:text-[#22B8E6]'
+                            : 'bg-black/[0.04] text-[#5B616E] hover:bg-black/[0.08] dark:bg-white/[0.05] dark:text-[#9399A6] dark:hover:bg-white/[0.1]'
+                        }`}
+                      >
+                        +{preset}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cloning}
+                    onClick={() => onClonePart(selectedPart.id, cloneCount)}
+                    className="btn-primary px-3 py-1 text-xs"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>
+                      {cloning ? t.workspace.toolbar.cloning : t.workspace.toolbar.cloneBtn}
+                    </span>
+                  </button>
                 </div>
               )}
             </div>

@@ -132,6 +132,12 @@ def _migrate_common_columns(eng) -> None:
                 if "preview_stl_path" not in job_cols:
                     conn.execute(text("ALTER TABLE print_jobs ADD COLUMN preview_stl_path VARCHAR(500)"))
 
+            part_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(print_job_parts)"))}
+            if part_cols:
+                if "preview_stl_path" not in part_cols:
+                    conn.execute(text("ALTER TABLE print_job_parts ADD COLUMN preview_stl_path VARCHAR(500)"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_print_job_parts_job_id ON print_job_parts (job_id)"))
+
             settings_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(system_settings)"))}
             if settings_cols:
                 if "setup_completed" not in settings_cols:
@@ -160,6 +166,7 @@ def _migrate_common_columns(eng) -> None:
         elif dialect == "postgresql":
             conn.execute(text("ALTER TABLE print_jobs ADD COLUMN IF NOT EXISTS slice_error TEXT"))
             conn.execute(text("ALTER TABLE print_jobs ADD COLUMN IF NOT EXISTS preview_stl_path VARCHAR(500)"))
+            conn.execute(text("ALTER TABLE print_job_parts ADD COLUMN IF NOT EXISTS preview_stl_path VARCHAR(500)"))
             conn.execute(
                 text("ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS setup_completed BOOLEAN NOT NULL DEFAULT FALSE")
             )

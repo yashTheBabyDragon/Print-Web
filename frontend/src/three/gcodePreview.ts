@@ -93,6 +93,8 @@ export interface ParsedGcode {
   extrusionSegmentsByFeature: Record<GcodeFeatureType, Float32Array>;
   /** Packed WidthMm, HeightMm, SpeedMmS per segment for each feature (3 floats per segment). */
   extrusionPropsByFeature?: Record<GcodeFeatureType, Float32Array>;
+  /** Extruder index (0..15) per segment for each feature. */
+  extrusionExtrudersByFeature?: Record<GcodeFeatureType, Uint8Array>;
   /** Packed X0, Y0, Z0, X1, Y1, Z1 per travel segment (6 floats per segment). */
   travelSegments: Float32Array;
   bounds: {
@@ -148,6 +150,19 @@ function createEmptyFeatureFloatMap(): Record<GcodeFeatureType, Float32Array> {
     support: new Float32Array(0),
     skirt_brim: new Float32Array(0),
     other: new Float32Array(0),
+  };
+}
+
+function createEmptyFeatureUint8Map(): Record<GcodeFeatureType, Uint8Array> {
+  return {
+    outer_wall: new Uint8Array(0),
+    inner_wall: new Uint8Array(0),
+    sparse_infill: new Uint8Array(0),
+    solid_infill: new Uint8Array(0),
+    overhang_bridge: new Uint8Array(0),
+    support: new Uint8Array(0),
+    skirt_brim: new Uint8Array(0),
+    other: new Uint8Array(0),
   };
 }
 
@@ -319,6 +334,7 @@ interface RawSegment {
   speedMmS: number;
   lengthMm: number;
   featureIdx: number;
+  extruderIdx: number;
   isTravel: boolean;
   layerIdx: number;
 }
@@ -348,6 +364,7 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
   let currentHeightMm = DEFAULT_LAYER_HEIGHT_MM;
   let hasExplicitHeight = false;
   let currentSpeedMmS = DEFAULT_SPEED_MM_S;
+  let currentExtruderIdx = 0;
 
   let explicitOriginCenter = false;
   let printableArea: PrintableAreaInfo | null = null;
@@ -440,6 +457,7 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
       ) {
         const prev = rawSegments[lastExtIdx];
         if (
+          prev.extruderIdx === currentExtruderIdx &&
           Math.abs(prev.widthMm - segWidth) < 0.01 &&
           Math.abs(prev.heightMm - actualHeight) < 0.01 &&
           Math.abs(prev.speedMmS - segSpeed) < 1.0
@@ -481,6 +499,7 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
         speedMmS: segSpeed,
         lengthMm: len,
         featureIdx: fIdx,
+        extruderIdx: currentExtruderIdx,
         isTravel: false,
         layerIdx: currentLayerIdx,
       });
@@ -522,6 +541,7 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
         speedMmS: segSpeed,
         lengthMm: len,
         featureIdx: TRAVEL_KIND,
+        extruderIdx: currentExtruderIdx,
         isTravel: true,
         layerIdx: currentLayerIdx,
       });
@@ -658,6 +678,14 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
         if (sMatch && Number(sMatch[1]) <= 0) {
           inEndGcode = true;
         }
+      }
+      continue;
+    }
+
+    if (/^T\d+$/.test(cmd)) {
+      const extIdx = Number(cmd.slice(1));
+      if (Number.isInteger(extIdx) && extIdx >= 0 && extIdx <= 15) {
+        currentExtruderIdx = extIdx;
       }
       continue;
     }
@@ -862,6 +890,7 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
       totalTravelSegments: 0,
       extrusionSegmentsByFeature: createEmptyFeatureFloatMap(),
       extrusionPropsByFeature: createEmptyFeatureFloatMap(),
+      extrusionExtrudersByFeature: createEmptyFeatureUint8Map(),
       travelSegments: new Float32Array(0),
       bounds: { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 },
     };
@@ -970,6 +999,17 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
     other: new Float32Array(featureCounts.other * 3),
   };
 
+  const extrusionExtrudersByFeature: Record<GcodeFeatureType, Uint8Array> = {
+    outer_wall: new Uint8Array(featureCounts.outer_wall),
+    inner_wall: new Uint8Array(featureCounts.inner_wall),
+    sparse_infill: new Uint8Array(featureCounts.sparse_infill),
+    solid_infill: new Uint8Array(featureCounts.solid_infill),
+    overhang_bridge: new Uint8Array(featureCounts.overhang_bridge),
+    support: new Uint8Array(featureCounts.support),
+    skirt_brim: new Uint8Array(featureCounts.skirt_brim),
+    other: new Uint8Array(featureCounts.other),
+  };
+
   const writeOffsets = createZeroFeatureCounts();
   const travelSegments = new Float32Array(travelCount * 6);
   let travelOffset = 0;
@@ -1007,6 +1047,8 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
       propBuf[pw++] = seg.heightMm;
       propBuf[pw] = seg.speedMmS;
 
+      extrusionExtrudersByFeature[feat][idx] = seg.extruderIdx;
+
       writeOffsets[feat]++;
     }
   }
@@ -1039,6 +1081,7 @@ export function parseGcode(text: string, options: ParseGcodeOptions): ParsedGcod
     totalTravelSegments: travelCount,
     extrusionSegmentsByFeature,
     extrusionPropsByFeature,
+    extrusionExtrudersByFeature,
     travelSegments,
     bounds: {
       minX: Number.isFinite(minX) ? minX : 0,
@@ -1144,9 +1187,11 @@ attribute vec3 aEnd;
 attribute float aWidth;
 attribute float aHeight;
 attribute float aSpeed;
+attribute float aExtruder;
 
 uniform float uColorMode;
 uniform vec3 uBaseColor;
+uniform vec3 uFilamentColors[16];
 uniform float uMinSpeed;
 uniform float uMaxSpeed;
 
@@ -1197,7 +1242,11 @@ void main() {
   vWorldNormal = normalize((modelMatrix * vec4(nLen > 1e-5 ? rawN / nLen : localUp, 0.0)).xyz);
 
   vVerticalT = 1.0 + position.z; // 1.0 at top of bead, 0.0 at bottom
-  vColor = uColorMode > 1.5 ? thermalSpeedColor(aSpeed) : uBaseColor;
+  int extIdx = int(clamp(aExtruder + 0.5, 0.0, 15.0));
+  vec3 filamentCol = uFilamentColors[extIdx];
+  vColor = uColorMode > 1.5
+    ? thermalSpeedColor(aSpeed)
+    : (uColorMode > 0.5 ? filamentCol : uBaseColor);
 
   gl_Position = projectionMatrix * modelViewMatrix * vec4(worldPos, 1.0);
 }
@@ -1239,9 +1288,24 @@ function colorModeToFloat(mode: PreviewColorMode): number {
   return 0.0;
 }
 
+const MAX_EXTRUDERS = 16;
+
+function buildFilamentColorArray(
+  fallbackColor: string,
+  extruderColors?: Record<number, string>
+): THREE.Color[] {
+  const fallback = fallbackColor || '#00A7D9';
+  const arr: THREE.Color[] = [];
+  for (let i = 0; i < MAX_EXTRUDERS; i++) {
+    arr.push(new THREE.Color(extruderColors?.[i] || fallback));
+  }
+  return arr;
+}
+
 function buildInstancedBeadGeometry(
   packed: Float32Array,
   props: Float32Array | undefined,
+  extruders: Uint8Array | undefined,
   segCount: number
 ): THREE.InstancedBufferGeometry {
   const unit = createUnitBeadAttributes();
@@ -1255,6 +1319,7 @@ function buildInstancedBeadGeometry(
   const widths = new Float32Array(segCount);
   const heights = new Float32Array(segCount);
   const speeds = new Float32Array(segCount);
+  const extruderAttr = new Float32Array(segCount);
 
   for (let s = 0; s < segCount; s++) {
     const pBase = s * 7;
@@ -1279,6 +1344,8 @@ function buildInstancedBeadGeometry(
       heights[s] = Math.max(0.02, zTop - zBot);
       speeds[s] = DEFAULT_SPEED_MM_S;
     }
+
+    extruderAttr[s] = extruders && extruders.length > s ? extruders[s] : 0;
   }
 
   geometry.setAttribute('aStart', new THREE.InstancedBufferAttribute(starts, 3));
@@ -1286,6 +1353,7 @@ function buildInstancedBeadGeometry(
   geometry.setAttribute('aWidth', new THREE.InstancedBufferAttribute(widths, 1));
   geometry.setAttribute('aHeight', new THREE.InstancedBufferAttribute(heights, 1));
   geometry.setAttribute('aSpeed', new THREE.InstancedBufferAttribute(speeds, 1));
+  geometry.setAttribute('aExtruder', new THREE.InstancedBufferAttribute(extruderAttr, 1));
   geometry.instanceCount = segCount;
 
   return geometry;
@@ -1308,6 +1376,7 @@ export class GcodePreviewRenderer {
   private nozzleGroup: THREE.Group;
   private colorMode: PreviewColorMode = 'line-type';
   private filamentColor = '#00A7D9';
+  private extruderColors: Record<number, string> = {};
   private hiddenFeatures = new Set<GcodeFeatureType>();
   private showTravels = false;
 
@@ -1343,10 +1412,11 @@ export class GcodePreviewRenderer {
     this.group.add(this.nozzleGroup);
   }
 
-  load(parsed: ParsedGcode, filamentColor: string): void {
+  load(parsed: ParsedGcode, filamentColor: string, extruderColors?: Record<number, string>): void {
     this.clearToolpaths();
     this.parsed = parsed;
     this.filamentColor = filamentColor || '#00A7D9';
+    this.extruderColors = extruderColors ? { ...extruderColors } : {};
 
     const minSpeed = parsed.speedRange?.minMmS ?? 0;
     const maxSpeed = parsed.speedRange?.maxMmS ?? 0;
@@ -1356,8 +1426,9 @@ export class GcodePreviewRenderer {
       if (segCount <= 0) continue;
       const packed = parsed.extrusionSegmentsByFeature[feature];
       const props = parsed.extrusionPropsByFeature?.[feature];
+      const extruders = parsed.extrusionExtrudersByFeature?.[feature];
 
-      const geometry = buildInstancedBeadGeometry(packed, props, segCount);
+      const geometry = buildInstancedBeadGeometry(packed, props, extruders, segCount);
       const baseColor = new THREE.Color(
         this.colorMode === 'filament' ? this.filamentColor : FEATURE_COLORS[feature]
       );
@@ -1368,6 +1439,9 @@ export class GcodePreviewRenderer {
         uniforms: {
           uColorMode: { value: colorModeToFloat(this.colorMode) },
           uBaseColor: { value: baseColor },
+          uFilamentColors: {
+            value: buildFilamentColorArray(this.filamentColor, this.extruderColors),
+          },
           uMinSpeed: { value: minSpeed },
           uMaxSpeed: { value: maxSpeed },
         },
@@ -1469,16 +1543,28 @@ export class GcodePreviewRenderer {
     this.nozzleGroup.visible = true;
   }
 
-  setColorMode(mode: PreviewColorMode, filamentColor: string): void {
+  setColorMode(
+    mode: PreviewColorMode,
+    filamentColor: string,
+    extruderColors?: Record<number, string>
+  ): void {
     this.colorMode = mode;
     this.filamentColor = filamentColor || '#00A7D9';
+    if (extruderColors !== undefined) {
+      this.extruderColors = { ...extruderColors };
+    }
     const modeFloat = colorModeToFloat(mode);
+    const fallback = this.filamentColor;
 
     for (const [feat, entry] of this.featureEntries.entries()) {
       entry.material.uniforms.uColorMode.value = modeFloat;
       entry.material.uniforms.uBaseColor.value.set(
         mode === 'filament' ? this.filamentColor : FEATURE_COLORS[feat]
       );
+      const palette = entry.material.uniforms.uFilamentColors.value as THREE.Color[];
+      for (let i = 0; i < MAX_EXTRUDERS; i++) {
+        palette[i].set(this.extruderColors[i] || fallback);
+      }
     }
   }
 

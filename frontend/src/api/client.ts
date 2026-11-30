@@ -14,6 +14,7 @@ import type {
   ClassEnrollment,
   ClassStudentRemoveResult,
   ClassTransferResult,
+  DeletePartResponse,
   FdmMonsterRemotePrinter,
   Filament,
   FilamentApiHealth,
@@ -29,6 +30,7 @@ import type {
   OrcaCatalogVendorSummary,
   OrcaFilamentImportResult,
   OrcaProfile,
+  PartTransformSync,
   PendingAccountRequest,
   PermissionCatalog,
   Printer,
@@ -225,16 +227,93 @@ export const api = {
   },
 
   // Jobs
-  uploadJob: (file: File, printerId: number, slotId: number) => {
+  uploadJobs: (
+    files: File[],
+    printerId: number,
+    slotId: number,
+    opts?: { jobId?: number; autoArrange?: boolean; spacingMm?: number }
+  ): Promise<JobDetail> => {
     const form = new FormData();
-    form.append('file', file);
+    for (const file of files) {
+      form.append('files', file);
+    }
     form.append('printer_id', String(printerId));
     form.append('slot_id', String(slotId));
+    if (opts?.jobId !== undefined) {
+      form.append('job_id', String(opts.jobId));
+    }
+    if (opts?.autoArrange !== undefined) {
+      form.append('auto_arrange', String(opts.autoArrange));
+    }
+    if (opts?.spacingMm !== undefined) {
+      form.append('spacing_mm', String(opts.spacingMm));
+    }
     return request<JobDetail>('/api/jobs/upload', {
       method: 'POST',
       body: form,
     });
   },
+  uploadJob: (file: File, printerId: number, slotId: number): Promise<JobDetail> =>
+    api.uploadJobs([file], printerId, slotId),
+  addJobParts: (
+    jobId: number,
+    files: File[],
+    opts?: { slotId?: number; autoArrange?: boolean; spacingMm?: number }
+  ): Promise<JobDetail> => {
+    const form = new FormData();
+    for (const file of files) {
+      form.append('files', file);
+    }
+    if (opts?.slotId !== undefined) {
+      form.append('slot_id', String(opts.slotId));
+    }
+    if (opts?.autoArrange !== undefined) {
+      form.append('auto_arrange', String(opts.autoArrange));
+    }
+    if (opts?.spacingMm !== undefined) {
+      form.append('spacing_mm', String(opts.spacingMm));
+    }
+    return request<JobDetail>(`/api/jobs/${jobId}/parts`, {
+      method: 'POST',
+      body: form,
+    });
+  },
+  fetchPartMeshBuffer: (meshUrl: string): Promise<ArrayBuffer> => requestBuffer(meshUrl),
+  cloneJobPart: (
+    jobId: number,
+    partId: number,
+    payload: {
+      count: number;
+      auto_arrange?: boolean;
+      spacing_mm?: number;
+      parts?: PartTransformSync[];
+    }
+  ): Promise<JobDetail> =>
+    request<JobDetail>(`/api/jobs/${jobId}/parts/${partId}/clone`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  reorientJobPart: (jobId: number, partId: number): Promise<JobDetail> =>
+    request<JobDetail>(`/api/jobs/${jobId}/parts/${partId}/reorient`, {
+      method: 'POST',
+    }),
+  deleteJobPart: (jobId: number, partId: number): Promise<DeletePartResponse> =>
+    request<DeletePartResponse>(`/api/jobs/${jobId}/parts/${partId}`, {
+      method: 'DELETE',
+    }),
+  arrangeJob: (
+    jobId: number,
+    payload: {
+      printer_id?: number;
+      spacing_mm?: number;
+      allow_rotation?: boolean;
+      parts?: PartTransformSync[];
+    }
+  ): Promise<JobDetail> =>
+    request<JobDetail>(`/api/jobs/${jobId}/arrange`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   reorientJob: (jobId: number) =>
     request<JobDetail>(`/api/jobs/${jobId}/reorient`, { method: 'POST' }),
   fetchJobMeshBuffer: (jobId: number) => requestBuffer(`/api/jobs/${jobId}/mesh`),

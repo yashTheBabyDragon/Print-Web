@@ -326,6 +326,22 @@ class SampleModelOut(BaseModel):
 
 # --- Jobs & Slicing ---
 
+class PartTransformSync(BaseModel):
+    part_id: int
+    slot_id: Optional[int] = None
+    pos_x_mm: float = 0.0
+    pos_y_mm: float = 0.0
+    quat_x: float = 0.0
+    quat_y: float = 0.0
+    quat_z: float = 0.0
+    quat_w: float = 1.0
+    scale: float = Field(default=1.0, gt=0.01, le=100.0)
+
+
+class PartSlicePayload(PartTransformSync):
+    pass
+
+
 class TransformPayload(BaseModel):
     printer_id: int
     slot_id: int
@@ -337,6 +353,7 @@ class TransformPayload(BaseModel):
     quat_w: float = 1.0
     scale: float = Field(default=1.0, gt=0.01, le=100.0)
     supports_enabled: bool = True
+    parts: Optional[list[PartSlicePayload]] = None
 
 
 class BudgetCheckOut(BaseModel):
@@ -357,6 +374,39 @@ class BoundingBoxOut(BaseModel):
     size_x_mm: float
     size_y_mm: float
     size_z_mm: float
+
+
+class JobPartOut(BaseModel):
+    id: int
+    sort_order: int
+    name: str
+    original_filename: str
+    mesh_url: str
+    slot_id: int
+    slot_index: int
+    slot_label: str
+    filament_id: Optional[int] = None
+    filament_name: Optional[str] = None
+    filament_material: Optional[str] = None
+    filament_color_hex: Optional[str] = None
+    pos_x_mm: float
+    pos_y_mm: float
+    quat_x: float
+    quat_y: float
+    quat_z: float
+    quat_w: float
+    scale: float
+    bbox: BoundingBoxOut
+
+
+class JobUsedFilamentOut(BaseModel):
+    slot_id: int
+    slot_index: int
+    slot_label: str
+    filament_id: Optional[int] = None
+    filament_name: Optional[str] = None
+    material: Optional[str] = None
+    color_hex: Optional[str] = None
 
 
 class JobDetail(BaseModel):
@@ -388,6 +438,10 @@ class JobDetail(BaseModel):
     quat_w: float
     scale: float
     bbox: BoundingBoxOut
+    parts: list[JobPartOut] = Field(default_factory=list)
+    part_count: int = 1
+    is_multicolor: bool = False
+    used_filaments: list[JobUsedFilamentOut] = Field(default_factory=list)
     estimated_grams: Optional[float] = None
     estimated_minutes: Optional[int] = None
     layer_count: Optional[int] = None
@@ -402,6 +456,25 @@ class JobDetail(BaseModel):
     updated_at: datetime
     submitted_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+
+
+class ClonePartRequest(BaseModel):
+    count: int = Field(default=1, ge=1, le=50)
+    auto_arrange: bool = True
+    spacing_mm: float = Field(default=6.0, ge=0.0, le=50.0)
+    parts: Optional[list[PartTransformSync]] = None
+
+
+class ArrangeJobRequest(BaseModel):
+    printer_id: Optional[int] = None
+    spacing_mm: float = Field(default=6.0, ge=0.0, le=50.0)
+    allow_rotation: bool = True
+    parts: Optional[list[PartTransformSync]] = None
+
+
+class DeletePartResponse(BaseModel):
+    deleted_job: bool
+    job: Optional[JobDetail] = None
 
 
 class MyJobsResponse(BaseModel):
