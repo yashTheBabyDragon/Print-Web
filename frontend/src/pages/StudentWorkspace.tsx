@@ -784,7 +784,11 @@ export function StudentWorkspace({
     try {
       const submitted = await api.submitJob(job.id);
       setJob(submitted);
-      setSuccessMsg(t.workspace.submitSuccess);
+      setSuccessMsg(
+        submitted.status === 'PRINTING'
+          ? t.workspace.submitStartedSuccess
+          : t.workspace.submitSuccess
+      );
       await refreshUser();
       await loadPrintersAndSamples();
     } catch (err) {

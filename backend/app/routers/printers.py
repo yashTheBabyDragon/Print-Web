@@ -11,7 +11,7 @@ from app.database import get_db
 from app.models import Printer, PrinterSlot, User
 from app.schemas import PrinterOut
 from app.services.budget import get_system_settings
-from app.services.fdm_monster import FdmMonsterError, get_fdm_adapter
+from app.services.fdm_monster import FdmMonsterError, LiveFdmMonsterAdapter, get_fdm_adapter
 from app.services.serializers import serialize_printer
 
 router = APIRouter(prefix="/api/printers", tags=["printers"])
@@ -41,10 +41,16 @@ async def list_enabled_printers(
         )
     )
 
+    dirty = False
     for p in printers:
         rp = remote_map.get(p.fdm_monster_id)
         if rp:
-            p.status = rp.status
-            p.queue_count = rp.queue_count
+            if p.status != rp.status or p.queue_count != rp.queue_count:
+                p.status = rp.status
+                p.queue_count = rp.queue_count
+                dirty = True
+
+    if dirty and isinstance(adapter, LiveFdmMonsterAdapter):
+        db.commit()
 
     return [serialize_printer(p) for p in printers]

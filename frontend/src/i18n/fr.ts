@@ -224,6 +224,7 @@ export const fr = {
     standalonePrinterNote: 'Imprimante autonome (téléchargez le fichier G-code)',
     requestApprovalBtn: 'Demander l’approbation',
     submitSuccess: 'Travail ajouté à la file d’impression.',
+    submitStartedSuccess: 'Impression envoyée et démarrée sur l’imprimante.',
     approvalSuccess: 'Demande d’approbation envoyée au laboratoire.',
     viewInMyPrints: 'Voir Mes impressions',
     approvalModalTitle: 'Demander une approbation',

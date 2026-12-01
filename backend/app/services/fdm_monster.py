@@ -141,7 +141,10 @@ class MockFdmMonsterAdapter:
         printer: Printer,
         gcode_path: Path,
         job: PrintJob,
+        *,
+        start_immediately: Optional[bool] = None,
     ) -> tuple[str, str]:
+        _ = start_immediately
         fdm_job_id = f"mock-fdm-{job.id}-{uuid.uuid4().hex[:8]}"
         _MOCK_JOBS[fdm_job_id] = {
             "fdm_printer_id": printer.fdm_monster_id,
@@ -287,7 +290,49 @@ class LiveFdmMonsterAdapter:
             if flags.get("closedOrError"):
                 return PrinterStatus.OFFLINE.value
 
+            state_text = str(state_obj.get("text", "")).strip().lower()
+            if "error" in state_text:
+                return PrinterStatus.ERROR.value
+            if "printing" in state_text or "paused" in state_text or "pausing" in state_text:
+                return PrinterStatus.PRINTING.value
+            if any(tok in state_text for tok in ("operational", "ready", "idle", "finished", "standby", "complete")):
+                return PrinterStatus.IDLE.value
+
         return PrinterStatus.OFFLINE.value
+
+    async def _fetch_live_printer_status(
+        self,
+        client: httpx.AsyncClient,
+        fdm_monster_id: str,
+        fallback: str,
+    ) -> str:
+        """Query FDM Monster's live socket cache for a single printer's current status."""
+        pid_q = quote(fdm_monster_id, safe="")
+        try:
+            sock_resp = await client.get(
+                f"{self.base_url}/api/v2/printer/{pid_q}/socket",
+                headers=self._headers(),
+                timeout=5.0,
+            )
+            if sock_resp.status_code == 200:
+                sock_data = sock_resp.json()
+                if isinstance(sock_data, dict) and (
+                    isinstance(sock_data.get("notify_status_update"), dict)
+                    or isinstance(sock_data.get("current"), dict)
+                ):
+                    return self._parse_socket_status(sock_data, enabled=True)
+        except Exception as exc:
+            logger.debug("Live socket status fetch failed for FDM Monster printer %s: %s", fdm_monster_id, exc)
+        return fallback
+
+    async def get_printer_status(
+        self,
+        fdm_monster_id: str,
+        fallback: str = PrinterStatus.IDLE.value,
+    ) -> str:
+        """Fetch live status for one printer from FDM Monster, falling back cleanly on error."""
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            return await self._fetch_live_printer_status(client, fdm_monster_id, fallback)
 
     @staticmethod
     def _split_remote_job_id(fdm_monster_job_id: str) -> tuple[Optional[str], str]:
@@ -365,6 +410,8 @@ class LiveFdmMonsterAdapter:
         printer: Printer,
         gcode_path: Path,
         job: PrintJob,
+        *,
+        start_immediately: Optional[bool] = None,
     ) -> tuple[str, str]:
         if not gcode_path.exists():
             raise FdmMonsterError("Sliced G-code file missing on disk")
@@ -374,6 +421,16 @@ class LiveFdmMonsterAdapter:
         unique_name = f"printweb_j{job.id}_{uuid.uuid4().hex[:6]}_{gcode_path.name}"
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
+                if start_immediately is not None:
+                    should_start = bool(start_immediately)
+                else:
+                    live_status = await self._fetch_live_printer_status(
+                        client,
+                        printer.fdm_monster_id,
+                        fallback=printer.status,
+                    )
+                    should_start = live_status != PrinterStatus.PRINTING.value
+
                 with gcode_path.open("rb") as fh:
                     files = {"file": (unique_name, fh, "application/octet-stream")}
                     upload_resp = await client.post(
@@ -391,16 +448,19 @@ class LiveFdmMonsterAdapter:
                 queue_resp = await client.post(
                     f"{self.base_url}/api/v2/print-queue/{printer_q}/from-file",
                     headers=self._headers(),
-                    json={"fileStorageId": file_storage_id, "addToQueue": True},
+                    json={"fileStorageId": file_storage_id, "addToQueue": not should_start},
                 )
                 queue_resp.raise_for_status()
                 payload = queue_resp.json()
                 job_obj = payload.get("job") if isinstance(payload.get("job"), dict) else payload
-                remote_num_id = str(job_obj.get("id") or payload.get("jobId") or job.id)
+                raw_remote_id = job_obj.get("id") if job_obj.get("id") is not None else payload.get("jobId")
+                if raw_remote_id is None or str(raw_remote_id).strip() == "":
+                    raise FdmMonsterError("FDM Monster did not return a remote job ID")
+                remote_num_id = str(raw_remote_id).strip()
                 remote_id = f"{printer.fdm_monster_id}:{remote_num_id}"
                 raw_status = str(job_obj.get("status", "QUEUED")).upper()
                 status_val = JobStatus.PRINTING.value if raw_status == "PRINTING" else JobStatus.QUEUED.value
-                if printer.status != PrinterStatus.PRINTING.value:
+                if should_start:
                     remote_job_q = quote(remote_num_id, safe="")
                     submit_resp = await client.post(
                         f"{self.base_url}/api/v2/print-queue/{printer_q}/submit/{remote_job_q}",

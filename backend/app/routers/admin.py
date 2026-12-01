@@ -30,6 +30,7 @@ from app.models import (
     PrintJobPart,
     Printer,
     PrinterSlot,
+    PrinterStatus,
     ProfileKind,
     SystemSettings,
     TeacherClass,
@@ -126,7 +127,12 @@ from app.services.budget import (
     get_effective_limits,
     get_system_settings,
 )
-from app.services.fdm_monster import FdmMonsterError, get_fdm_adapter, normalize_fdm_api_key
+from app.services.fdm_monster import (
+    FdmMonsterError,
+    LiveFdmMonsterAdapter,
+    get_fdm_adapter,
+    normalize_fdm_api_key,
+)
 from app.services.filament_api import (
     FilamentApiClient,
     FilamentApiError,
@@ -498,11 +504,16 @@ async def admin_list_printers(
             .order_by(Printer.id.asc())
         )
     )
+    dirty = False
     for p in printers:
         rp = remote_map.get(p.fdm_monster_id)
         if rp:
-            p.status = rp.status
-            p.queue_count = rp.queue_count
+            if p.status != rp.status or p.queue_count != rp.queue_count:
+                p.status = rp.status
+                p.queue_count = rp.queue_count
+                dirty = True
+    if dirty and isinstance(adapter, LiveFdmMonsterAdapter):
+        db.commit()
     return [serialize_admin_printer(p) for p in printers]
 
 
@@ -3521,6 +3532,13 @@ async def admin_decide_approval(
             job.user.max_print_minutes_override = body.new_max_print_minutes
 
     adapter = get_fdm_adapter(sys_settings)
+    if job.printer is not None and isinstance(adapter, LiveFdmMonsterAdapter):
+        live_status = await adapter.get_printer_status(
+            job.printer.fdm_monster_id,
+            fallback=job.printer.status,
+        )
+        job.printer.status = live_status
+
     gcode_path = Path(job.sliced_output_path or "")
     try:
         remote_id, remote_status = await adapter.queue_job(job.printer, gcode_path, job)
@@ -3532,6 +3550,11 @@ async def admin_decide_approval(
 
     job.fdm_monster_job_id = remote_id
     job.status = remote_status
+    if job.printer is not None and isinstance(adapter, LiveFdmMonsterAdapter):
+        if remote_status == JobStatus.PRINTING.value:
+            job.printer.status = PrinterStatus.PRINTING.value
+        elif remote_status == JobStatus.QUEUED.value:
+            job.printer.queue_count = (job.printer.queue_count or 0) + 1
     db.commit()
     db.refresh(job)
     return serialize_job(db, job, sys_settings)

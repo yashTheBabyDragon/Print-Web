@@ -789,44 +789,272 @@ def test_live_fdm_monster_queue_job_submits_when_idle_and_queues_when_printing(m
     import asyncio
     from types import SimpleNamespace
     import httpx
-    from app.services.fdm_monster import LiveFdmMonsterAdapter
+    from app.services.fdm_monster import FdmMonsterError, LiveFdmMonsterAdapter
 
     gcode_path = tmp_path / "model.gcode"
     gcode_path.write_text("; sample gcode\nG28\n", encoding="utf-8")
 
-    called_urls: list[str] = []
+    called_posts: list[tuple[str, object]] = []
+    socket_state = {"mode": "idle"}
+
+    async def mock_get(self, url, **kwargs):  # noqa: ANN001
+        req = httpx.Request("GET", url)
+        if str(url).endswith("/api/v2/printer/4/socket"):
+            if socket_state["mode"] == "error":
+                return httpx.Response(500, json={"error": "boom"}, request=req)
+            state_str = "printing" if socket_state["mode"] == "printing" else "standby"
+            return httpx.Response(
+                200,
+                json={"notify_status_update": {"payload": {"print_stats": {"state": state_str}}}},
+                request=req,
+            )
+        raise AssertionError(f"Unexpected GET url: {url}")
 
     async def mock_post(self, url, **kwargs):  # noqa: ANN001
-        called_urls.append(str(url))
+        called_posts.append((str(url), kwargs.get("json")))
         req = httpx.Request("POST", url)
         if str(url).endswith("/api/v2/file-storage/upload"):
             return httpx.Response(200, json={"fileStorageId": "fs-1"}, request=req)
         if str(url).endswith("/api/v2/print-queue/4/from-file"):
+            if socket_state.get("omit_job_id"):
+                return httpx.Response(200, json={"status": "QUEUED"}, request=req)
             return httpx.Response(200, json={"id": 42, "status": "QUEUED"}, request=req)
         if str(url).endswith("/api/v2/print-queue/4/submit/42"):
             return httpx.Response(200, json={"message": "Job submitted to printer for printing"}, request=req)
         raise AssertionError(f"Unexpected POST url: {url}")
 
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
     adapter = LiveFdmMonsterAdapter("http://fdm-monster:4000", "fdmm_api_" + ("B" * 43))
     job = SimpleNamespace(id=99)
 
+    # 1) Idle printer -> addToQueue: False + /submit/42 -> PRINTING
+    socket_state["mode"] = "idle"
     idle_printer = SimpleNamespace(id=3, fdm_monster_id="4", status="idle")
     remote_id_idle, status_idle = asyncio.run(adapter.queue_job(idle_printer, gcode_path, job))
     assert remote_id_idle == "4:42"
     assert status_idle == "PRINTING"
-    assert called_urls == [
-        "http://fdm-monster:4000/api/v2/file-storage/upload",
-        "http://fdm-monster:4000/api/v2/print-queue/4/from-file",
-        "http://fdm-monster:4000/api/v2/print-queue/4/submit/42",
+    assert called_posts == [
+        ("http://fdm-monster:4000/api/v2/file-storage/upload", None),
+        ("http://fdm-monster:4000/api/v2/print-queue/4/from-file", {"fileStorageId": "fs-1", "addToQueue": False}),
+        ("http://fdm-monster:4000/api/v2/print-queue/4/submit/42", None),
     ]
 
-    called_urls.clear()
+    # 2) Busy printer (live socket reports printing) -> addToQueue: True, no /submit/
+    called_posts.clear()
+    socket_state["mode"] = "printing"
     busy_printer = SimpleNamespace(id=3, fdm_monster_id="4", status="printing")
     remote_id_busy, status_busy = asyncio.run(adapter.queue_job(busy_printer, gcode_path, job))
     assert remote_id_busy == "4:42"
     assert status_busy == "QUEUED"
-    assert called_urls == [
-        "http://fdm-monster:4000/api/v2/file-storage/upload",
-        "http://fdm-monster:4000/api/v2/print-queue/4/from-file",
+    assert called_posts == [
+        ("http://fdm-monster:4000/api/v2/file-storage/upload", None),
+        ("http://fdm-monster:4000/api/v2/print-queue/4/from-file", {"fileStorageId": "fs-1", "addToQueue": True}),
     ]
+
+    # 3) Stale DB printer.status="printing" overridden by live socket "standby" -> starts immediately
+    called_posts.clear()
+    socket_state["mode"] = "idle"
+    stale_printer = SimpleNamespace(id=3, fdm_monster_id="4", status="printing")
+    remote_id_stale, status_stale = asyncio.run(adapter.queue_job(stale_printer, gcode_path, job))
+    assert remote_id_stale == "4:42"
+    assert status_stale == "PRINTING"
+    assert called_posts[1][1] == {"fileStorageId": "fs-1", "addToQueue": False}
+    assert called_posts[2][0] == "http://fdm-monster:4000/api/v2/print-queue/4/submit/42"
+
+    # 4) Socket endpoint 500 falls back cleanly to printer.status
+    called_posts.clear()
+    socket_state["mode"] = "error"
+    remote_id_fb_idle, status_fb_idle = asyncio.run(adapter.queue_job(idle_printer, gcode_path, job))
+    assert (remote_id_fb_idle, status_fb_idle) == ("4:42", "PRINTING")
+    called_posts.clear()
+    remote_id_fb_busy, status_fb_busy = asyncio.run(adapter.queue_job(busy_printer, gcode_path, job))
+    assert (remote_id_fb_busy, status_fb_busy) == ("4:42", "QUEUED")
+
+    # 5) Missing remote job ID in /from-file response raises FdmMonsterError instead of using local job.id
+    called_posts.clear()
+    socket_state["mode"] = "idle"
+    socket_state["omit_job_id"] = True
+    with pytest.raises(FdmMonsterError, match="remote job ID"):
+        asyncio.run(adapter.queue_job(idle_printer, gcode_path, job))
+
+
+def test_parse_socket_status_state_text_fallback():
+    from app.services.fdm_monster import LiveFdmMonsterAdapter
+
+    assert (
+        LiveFdmMonsterAdapter._parse_socket_status(
+            {"current": {"payload": {"state": {"text": "Printing", "flags": {}}}}},
+            enabled=True,
+        )
+        == "printing"
+    )
+    assert (
+        LiveFdmMonsterAdapter._parse_socket_status(
+            {"current": {"payload": {"state": {"text": "Operational", "flags": {}}}}},
+            enabled=True,
+        )
+        == "idle"
+    )
+    assert (
+        LiveFdmMonsterAdapter._parse_socket_status(
+            {"current": {"payload": {"state": {"text": "Error: thermal runaway", "flags": {}}}}},
+            enabled=True,
+        )
+        == "error"
+    )
+
+
+def test_live_submit_approval_and_printer_listing_sync_status(dev_client: TestClient, monkeypatch):
+    import httpx
+
+    student_login = _login(dev_client, "2345678", "student123")
+    student_token = student_login["access_token"]
+    teacher_id = student_login["user"]["teachers"][0]["id"]
+    admin_token = _login(dev_client, "admin", "admin123")["access_token"]
+
+    printers = dev_client.get("/api/printers", headers=_auth(student_token)).json()
+    target = next(p for p in printers if not p["fdm_monster_id"].startswith("manual-"))
+    slot = next(s for s in target["slots"] if s["is_loaded"])
+    remote_pid = target["fdm_monster_id"]
+
+    # Switch DB to live FDM Monster mode with valid token and stale printing status on target printer
+    with database.SessionLocal() as db:
+        cfg = db.get(SystemSettings, 1)
+        assert cfg is not None
+        cfg.fdm_monster_mode = "live"
+        cfg.fdm_monster_url = "http://fdm-monster:4000"
+        cfg.fdm_monster_api_key = "fdmm_api_" + ("C" * 43)
+        p_row = db.get(Printer, target["id"])
+        assert p_row is not None
+        p_row.status = "printing"
+        p_row.queue_count = 2
+        db.commit()
+
+    socket_state = {"mode": "idle", "queue_count": 0}
+    post_calls: list[tuple[str, object]] = []
+
+    async def mock_get(self, url, **kwargs):  # noqa: ANN001
+        req = httpx.Request("GET", url)
+        u = str(url)
+        if u.endswith("/api/v2/printer"):
+            return httpx.Response(
+                200,
+                json=[{"id": remote_pid, "name": target["name"], "printerType": 1, "enabled": True}],
+                request=req,
+            )
+        if u.endswith(f"/api/v2/printer/{remote_pid}/socket"):
+            state_str = "printing" if socket_state["mode"] == "printing" else "standby"
+            return httpx.Response(
+                200,
+                json={"notify_status_update": {"payload": {"print_stats": {"state": state_str}}}},
+                request=req,
+            )
+        if u.endswith(f"/api/v2/print-queue/{remote_pid}"):
+            return httpx.Response(
+                200,
+                json={"count": socket_state["queue_count"], "queue": []},
+                request=req,
+            )
+        raise AssertionError(f"Unexpected GET url: {url}")
+
+    async def mock_post(self, url, **kwargs):  # noqa: ANN001
+        u = str(url)
+        post_calls.append((u, kwargs.get("json")))
+        req = httpx.Request("POST", url)
+        if u.endswith("/api/v2/file-storage/upload"):
+            return httpx.Response(200, json={"fileStorageId": "fs-live-1"}, request=req)
+        if u.endswith(f"/api/v2/print-queue/{remote_pid}/from-file"):
+            return httpx.Response(200, json={"id": 77, "status": "QUEUED"}, request=req)
+        if u.endswith(f"/api/v2/print-queue/{remote_pid}/submit/77"):
+            return httpx.Response(200, json={"message": "Job submitted"}, request=req)
+        raise AssertionError(f"Unexpected POST url: {url}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+
+    def _upload_and_slice(name: str = "part.stl") -> int:
+        up = dev_client.post(
+            "/api/jobs/upload",
+            headers=_auth(student_token),
+            files={"file": (name, _make_cube_stl_bytes(), "model/stl")},
+            data={"printer_id": str(target["id"]), "slot_id": str(slot["id"])},
+        )
+        assert up.status_code == 201, up.text
+        jid = up.json()["id"]
+        sl = dev_client.post(
+            f"/api/jobs/{jid}/slice?sync=true",
+            headers=_auth(student_token),
+            json={
+                "printer_id": target["id"],
+                "slot_id": slot["id"],
+                "pos_x_mm": 0.0,
+                "pos_y_mm": 0.0,
+                "quat_x": 0.0,
+                "quat_y": 0.0,
+                "quat_z": 0.0,
+                "quat_w": 1.0,
+                "scale": 1.0,
+                "supports_enabled": True,
+            },
+        )
+        assert sl.status_code == 200, sl.text
+        return jid
+
+    # 1) submit_job overrides stale DB "printing" using live socket "idle" and starts print immediately
+    job1_id = _upload_and_slice("live1.stl")
+    sub1 = dev_client.post(f"/api/jobs/{job1_id}/submit", headers=_auth(student_token))
+    assert sub1.status_code == 200, sub1.text
+    assert sub1.json()["status"] == "PRINTING"
+    assert post_calls == [
+        ("http://fdm-monster:4000/api/v2/file-storage/upload", None),
+        (
+            f"http://fdm-monster:4000/api/v2/print-queue/{remote_pid}/from-file",
+            {"fileStorageId": "fs-live-1", "addToQueue": False},
+        ),
+        (f"http://fdm-monster:4000/api/v2/print-queue/{remote_pid}/submit/77", None),
+    ]
+    with database.SessionLocal() as db:
+        assert db.get(Printer, target["id"]).status == "printing"
+
+    # 2) GET /api/printers in live mode persists live status/queue_count to DB
+    socket_state["mode"] = "idle"
+    socket_state["queue_count"] = 0
+    listed = dev_client.get("/api/printers", headers=_auth(student_token))
+    assert listed.status_code == 200, listed.text
+    with database.SessionLocal() as db:
+        p_row = db.get(Printer, target["id"])
+        assert p_row.status == "idle"
+        assert p_row.queue_count == 0
+
+    # 3) submit_job sees stale DB "idle" while live socket reports "printing" -> 409 PRINTER_BUSY & persists "printing"
+    job2_id = _upload_and_slice("live2.stl")
+    socket_state["mode"] = "printing"
+    post_calls.clear()
+    sub2 = dev_client.post(f"/api/jobs/{job2_id}/submit", headers=_auth(student_token))
+    assert sub2.status_code == 409, sub2.text
+    assert sub2.json()["detail"]["code"] == "PRINTER_BUSY"
+    assert post_calls == []
+    with database.SessionLocal() as db:
+        assert db.get(Printer, target["id"]).status == "printing"
+
+    # 4) Admin approval with stale DB "printing" while live socket is "idle" -> starts immediately (PRINTING)
+    req_app = dev_client.post(
+        f"/api/jobs/{job2_id}/request-approval",
+        headers=_auth(student_token),
+        json={"note": "Need print", "teacher_id": teacher_id},
+    )
+    assert req_app.status_code == 200, req_app.text
+    socket_state["mode"] = "idle"
+    post_calls.clear()
+    app_resp = dev_client.post(
+        f"/api/admin/approvals/{job2_id}/decision",
+        headers=_auth(admin_token),
+        json={"decision": "approve_once"},
+    )
+    assert app_resp.status_code == 200, app_resp.text
+    assert app_resp.json()["status"] == "PRINTING"
+    assert post_calls[1][1] == {"fileStorageId": "fs-live-1", "addToQueue": False}
+    assert post_calls[2][0] == f"http://fdm-monster:4000/api/v2/print-queue/{remote_pid}/submit/77"
+    with database.SessionLocal() as db:
+        assert db.get(Printer, target["id"]).status == "printing"

@@ -226,6 +226,7 @@ export const en: Translations = {
     standalonePrinterNote: 'Standalone printer (slice & download G-code directly)',
     requestApprovalBtn: 'Request approval',
     submitSuccess: 'Print job added to the queue.',
+    submitStartedSuccess: 'Print job sent and started on the printer.',
     approvalSuccess: 'Approval request sent to the lab.',
     viewInMyPrints: 'View My Prints',
     approvalModalTitle: 'Request approval',

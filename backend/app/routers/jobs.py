@@ -26,6 +26,7 @@ from app.models import (
     PrintJobPart,
     Printer,
     PrinterSlot,
+    PrinterStatus,
     SystemSettings,
     TeacherClass,
     User,
@@ -54,7 +55,7 @@ from app.services.drafts import (
     purge_expired_drafts,
     unlink_unreferenced_job_files,
 )
-from app.services.fdm_monster import FdmMonsterError, get_fdm_adapter
+from app.services.fdm_monster import FdmMonsterError, LiveFdmMonsterAdapter, get_fdm_adapter
 from app.services.filament_api import sync_printer_filament
 from app.services.notifications import notify_job_completed
 from app.services.profiles import read_upload_bounded
@@ -1287,7 +1288,17 @@ async def submit_job(
             },
         )
 
-    if job.printer and job.printer.status == "printing":
+    adapter = get_fdm_adapter(sys_settings)
+    if job.printer is not None and isinstance(adapter, LiveFdmMonsterAdapter):
+        live_status = await adapter.get_printer_status(
+            job.printer.fdm_monster_id,
+            fallback=job.printer.status,
+        )
+        if live_status != job.printer.status:
+            job.printer.status = live_status
+            db.commit()
+
+    if job.printer and job.printer.status == PrinterStatus.PRINTING.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1316,10 +1327,14 @@ async def submit_job(
             },
         )
 
-    adapter = get_fdm_adapter(sys_settings)
     gcode_path = Path(job.sliced_output_path or "")
     try:
-        remote_id, remote_status = await adapter.queue_job(job.printer, gcode_path, job)
+        remote_id, remote_status = await adapter.queue_job(
+            job.printer,
+            gcode_path,
+            job,
+            start_immediately=True,
+        )
     except FdmMonsterError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -1329,6 +1344,11 @@ async def submit_job(
     job.fdm_monster_job_id = remote_id
     job.status = remote_status
     job.submitted_at = utcnow()
+    if job.printer is not None and isinstance(adapter, LiveFdmMonsterAdapter):
+        if remote_status == JobStatus.PRINTING.value:
+            job.printer.status = PrinterStatus.PRINTING.value
+        elif remote_status == JobStatus.QUEUED.value:
+            job.printer.queue_count = (job.printer.queue_count or 0) + 1
     db.commit()
     db.refresh(job)
     return serialize_job(db, _load_job_for_owner(db, job.id, current_user), sys_settings)
