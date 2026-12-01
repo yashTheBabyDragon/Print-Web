@@ -145,7 +145,7 @@ async function requestText(path: string, options: RequestInit = {}): Promise<str
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const res = await fetch(path, { cache: 'no-store', ...options, headers });
+  const res = await fetch(path, { ...options, headers });
   if (!res.ok) {
     throw await parseErrorResponse(res);
   }

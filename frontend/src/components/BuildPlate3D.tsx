@@ -412,6 +412,8 @@ export function BuildPlate3D({
   workspaceModeRef.current = workspaceMode;
   const filamentColorRef = useRef(filamentColor);
   filamentColorRef.current = filamentColor;
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
 
   const [isMobileViewport, setIsMobileViewport] = useState(
     typeof window !== 'undefined' &&
@@ -427,8 +429,11 @@ export function BuildPlate3D({
   const isDraggingGizmoRef = useRef(false);
   const lastBuiltScaleRef = useRef(1.0);
   const layBuiltKeyRef = useRef<string | null>(null);
+  const layScaleStaleRef = useRef(false);
   const requestRenderRef = useRef<() => void>(() => {});
   const requestShadowUpdateRef = useRef<() => void>(() => {});
+
+  const [contextLost, setContextLost] = useState(false);
 
   const [activeTool, setActiveTool] = useState<ToolMode | null>('move');
   const activeToolRef = useRef<ToolMode | null>(activeTool);
@@ -833,7 +838,9 @@ export function BuildPlate3D({
     transformControlsRef.current = transformControls;
 
     let animId = 0;
+    let hoverRafId = 0;
     let isDisposed = false;
+    let isContextLost = false;
     let isInRenderFrame = false;
 
     const getSelectedInst = (): PartSceneInstance | undefined => {
@@ -843,7 +850,7 @@ export function BuildPlate3D({
 
     const renderFrame = () => {
       animId = 0;
-      if (isDisposed) return;
+      if (isDisposed || !isVisibleRef.current || isContextLost) return;
 
       isInRenderFrame = true;
       const cameraMoved = controls.update();
@@ -857,9 +864,9 @@ export function BuildPlate3D({
         scaleGizmo.group.visible &&
         !scaleGizmo.isDragging
       ) {
-        selInst.pivot.updateMatrixWorld(true);
-        const box = getExactPartBox(selInst);
+        const box = selInst.latestBox ?? getExactPartBox(selInst);
         if (!box.isEmpty()) {
+          if (!selInst.latestBox) selInst.latestBox = box;
           scaleGizmo.updateFromBox(box, camera);
         }
       }
@@ -872,7 +879,7 @@ export function BuildPlate3D({
     };
 
     const requestRender = () => {
-      if (isDisposed || animId !== 0) return;
+      if (isDisposed || !isVisibleRef.current || isContextLost || animId !== 0) return;
       animId = requestAnimationFrame(renderFrame);
     };
 
@@ -968,10 +975,30 @@ export function BuildPlate3D({
     let prevScaleHover = false;
     let prevSnapHoverObj: THREE.Object3D | null = null;
 
+    let cachedRect: DOMRect | null = null;
+    const invalidateCanvasRect = () => {
+      cachedRect = null;
+    };
+    const getCanvasRect = (): DOMRect => {
+      if (!cachedRect) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          cachedRect = rect;
+        }
+        return rect;
+      }
+      return cachedRect;
+    };
+
+    const updatePointerFromCoords = (clientX: number, clientY: number) => {
+      const rect = getCanvasRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
     const updatePointer = (ev: PointerEvent) => {
-      const rect = renderer.domElement.getBoundingClientRect();
-      pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
-      pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      updatePointerFromCoords(ev.clientX, ev.clientY);
     };
 
     const alignLocalNormalToBed = (localNormal: THREE.Vector3) => {
@@ -1081,77 +1108,74 @@ export function BuildPlate3D({
       }
     };
 
-    const onPointerMove = (ev: PointerEvent) => {
+    let pendingHoverClientX = 0;
+    let pendingHoverClientY = 0;
+
+    const cancelPendingHover = () => {
+      if (hoverRafId !== 0) {
+        cancelAnimationFrame(hoverRafId);
+        hoverRafId = 0;
+      }
+    };
+
+    const clearIdleHover = () => {
+      let needsRender = false;
+      if (prevScaleHover) {
+        prevScaleHover = false;
+        scaleGizmo.setHovered(false);
+        needsRender = true;
+      }
+      if (prevSnapHoverObj !== null) {
+        prevSnapHoverObj = null;
+        layOverlay.setHoveredObject(null);
+        needsRender = true;
+      }
+      if (renderer.domElement.style.cursor !== 'default') {
+        renderer.domElement.style.cursor = 'default';
+      }
+      if (needsRender) {
+        requestRender();
+      }
+    };
+
+    const runIdleHoverRaycast = () => {
+      hoverRafId = 0;
       if (
+        isDisposed ||
+        !isVisibleRef.current ||
+        isContextLost ||
         isMobileViewportRef.current ||
         partInstancesRef.current.size === 0 ||
         workspaceModeRef.current !== 'prepare'
       ) {
-        if (renderer.domElement.style.cursor !== 'default') {
-          renderer.domElement.style.cursor = 'default';
-        }
+        return;
+      }
+      if (
+        scaleGizmo.isDragging ||
+        transformControls.dragging ||
+        transformControls.axis !== null ||
+        isDraggingMesh
+      ) {
         return;
       }
 
-      updatePointer(ev);
+      const rect = getCanvasRect();
+      if (
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        pendingHoverClientX < rect.left ||
+        pendingHoverClientX > rect.right ||
+        pendingHoverClientY < rect.top ||
+        pendingHoverClientY > rect.bottom
+      ) {
+        clearIdleHover();
+        return;
+      }
+
+      updatePointerFromCoords(pendingHoverClientX, pendingHoverClientY);
       raycaster.setFromCamera(pointer, camera);
 
       const selInst = getSelectedInst();
-      const selPart = selectedPartRef.current;
-
-      if (scaleGizmo.isDragging && selInst && selPart) {
-        const nextScale = scaleGizmo.updateDrag(raycaster);
-        if (nextScale !== null) {
-          const cur = selPart.transform;
-          const quat = new THREE.Quaternion(cur.quatX, cur.quatY, cur.quatZ, cur.quatW).normalize();
-          selInst.pivot.quaternion.copy(quat);
-          selInst.pivot.scale.setScalar(nextScale);
-          selInst.pivot.position.set(0, 0, 0);
-          selInst.pivot.updateMatrixWorld(true);
-
-          const box = getExactPartBox(selInst);
-          if (!box.isEmpty()) {
-            const center = new THREE.Vector3();
-            box.getCenter(center);
-            selInst.pivot.position.set(cur.posX - center.x, cur.posY - center.y, -box.min.z);
-            selInst.pivot.updateMatrixWorld(true);
-
-            const finalBox = getExactPartBox(selInst);
-            selInst.latestBox = finalBox;
-            recomputePlateBoundsAndHighlights();
-            scaleGizmo.updateFromBox(finalBox, camera);
-            requestShadowUpdate();
-            onPartTransformChangeRef.current(selPart.id, {
-              ...cur,
-              scale: Number(nextScale.toFixed(4)),
-            });
-          }
-        }
-        renderer.domElement.style.cursor = 'grabbing';
-        return;
-      }
-
-      if (transformControls.dragging || transformControls.axis !== null) {
-        renderer.domElement.style.cursor = transformControls.dragging ? 'grabbing' : 'pointer';
-        return;
-      }
-
-      if (isDraggingMesh && draggingPartId !== null) {
-        const dragPart = partsRef.current.find((p) => p.id === draggingPartId);
-        if (dragPart) {
-          const planeHit = new THREE.Vector3();
-          if (raycaster.ray.intersectPlane(bedPlane, planeHit)) {
-            const nextX = Number((planeHit.x + dragOffset.x).toFixed(1));
-            const nextY = Number((planeHit.y + dragOffset.y).toFixed(1));
-            onPartTransformChangeRef.current(draggingPartId, {
-              ...dragPart.transform,
-              posX: nextX,
-              posY: nextY,
-            });
-          }
-        }
-        return;
-      }
 
       if (activeToolRef.current === 'scale' && selInst) {
         const hitGizmo = scaleGizmo.isHit(raycaster);
@@ -1185,6 +1209,104 @@ export function BuildPlate3D({
         renderer.domElement.style.cursor = activeToolRef.current === 'move' ? 'grab' : 'pointer';
       } else {
         renderer.domElement.style.cursor = 'default';
+      }
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      if (!isVisibleRef.current) return;
+
+      if (
+        isMobileViewportRef.current ||
+        partInstancesRef.current.size === 0 ||
+        workspaceModeRef.current !== 'prepare'
+      ) {
+        cancelPendingHover();
+        if (renderer.domElement.style.cursor !== 'default') {
+          renderer.domElement.style.cursor = 'default';
+        }
+        return;
+      }
+
+      const selInst = getSelectedInst();
+      const selPart = selectedPartRef.current;
+
+      if (scaleGizmo.isDragging && selInst && selPart) {
+        cancelPendingHover();
+        updatePointer(ev);
+        raycaster.setFromCamera(pointer, camera);
+        const nextScale = scaleGizmo.updateDrag(raycaster);
+        if (nextScale !== null) {
+          const cur = selPart.transform;
+          const quat = new THREE.Quaternion(cur.quatX, cur.quatY, cur.quatZ, cur.quatW).normalize();
+          selInst.pivot.quaternion.copy(quat);
+          selInst.pivot.scale.setScalar(nextScale);
+          selInst.pivot.position.set(0, 0, 0);
+          selInst.pivot.updateMatrixWorld(true);
+
+          const box = getExactPartBox(selInst);
+          if (!box.isEmpty()) {
+            const center = new THREE.Vector3();
+            box.getCenter(center);
+            selInst.pivot.position.set(cur.posX - center.x, cur.posY - center.y, -box.min.z);
+            selInst.pivot.updateMatrixWorld(true);
+
+            const finalBox = getExactPartBox(selInst);
+            selInst.latestBox = finalBox;
+            recomputePlateBoundsAndHighlights();
+            scaleGizmo.updateFromBox(finalBox, camera);
+            requestShadowUpdate();
+            onPartTransformChangeRef.current(selPart.id, {
+              ...cur,
+              scale: Number(nextScale.toFixed(4)),
+            });
+          }
+        }
+        renderer.domElement.style.cursor = 'grabbing';
+        return;
+      }
+
+      if (transformControls.dragging) {
+        cancelPendingHover();
+        renderer.domElement.style.cursor = 'grabbing';
+        return;
+      }
+
+      if (isDraggingMesh && draggingPartId !== null) {
+        cancelPendingHover();
+        updatePointer(ev);
+        raycaster.setFromCamera(pointer, camera);
+        const dragPart = partsRef.current.find((p) => p.id === draggingPartId);
+        if (dragPart) {
+          const planeHit = new THREE.Vector3();
+          if (raycaster.ray.intersectPlane(bedPlane, planeHit)) {
+            const nextX = Number((planeHit.x + dragOffset.x).toFixed(1));
+            const nextY = Number((planeHit.y + dragOffset.y).toFixed(1));
+            onPartTransformChangeRef.current(draggingPartId, {
+              ...dragPart.transform,
+              posX: nextX,
+              posY: nextY,
+            });
+          }
+        }
+        return;
+      }
+
+      if (ev.target !== renderer.domElement) {
+        cancelPendingHover();
+        clearIdleHover();
+        return;
+      }
+
+      if (transformControls.axis !== null) {
+        cancelPendingHover();
+        renderer.domElement.style.cursor = 'pointer';
+        return;
+      }
+
+      pendingHoverClientX = ev.clientX;
+      pendingHoverClientY = ev.clientY;
+      if (hoverRafId === 0) {
+        hoverRafId = requestAnimationFrame(runIdleHoverRaycast);
       }
     };
 
@@ -1231,13 +1353,36 @@ export function BuildPlate3D({
       }
     };
 
+    const onContextLost = (ev: Event) => {
+      ev.preventDefault();
+      isContextLost = true;
+      if (animId !== 0) {
+        cancelAnimationFrame(animId);
+        animId = 0;
+      }
+      cancelPendingHover();
+      setContextLost(true);
+    };
+
+    const onContextRestored = () => {
+      isContextLost = false;
+      setContextLost(false);
+      renderer.shadowMap.needsUpdate = true;
+      requestRender();
+    };
+
     renderer.domElement.addEventListener('pointerdown', onPointerDown, { capture: true });
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('resize', invalidateCanvasRect, { passive: true });
+    window.addEventListener('scroll', invalidateCanvasRect, { capture: true, passive: true });
 
     requestRender();
 
     const observer = new ResizeObserver(() => {
+      invalidateCanvasRect();
       if (!container) return;
       const w = container.clientWidth;
       const h = container.clientHeight;
@@ -1257,12 +1402,17 @@ export function BuildPlate3D({
     return () => {
       isDisposed = true;
       cancelAnimationFrame(animId);
+      cancelPendingHover();
       requestRenderRef.current = () => {};
       requestShadowUpdateRef.current = () => {};
       observer.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown, { capture: true });
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('resize', invalidateCanvasRect);
+      window.removeEventListener('scroll', invalidateCanvasRect, { capture: true });
       controls.removeEventListener('change', onControlsChange);
       transformControls.removeEventListener('change', requestRender);
       transformControls.removeEventListener('dragging-changed', onDraggingChanged);
@@ -1346,7 +1496,9 @@ export function BuildPlate3D({
     bedGroup.add(grid);
 
     // Subtle plate perimeter hairline
-    const borderGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(bedX, bedY, 0.2));
+    const borderSourceGeo = new THREE.BoxGeometry(bedX, bedY, 0.2);
+    const borderGeo = new THREE.EdgesGeometry(borderSourceGeo);
+    borderSourceGeo.dispose();
     const borderMat = new THREE.LineBasicMaterial({
       color: theme === 'dark' ? 0x3b4252 : 0xb8c0ce,
       transparent: true,
@@ -1357,7 +1509,9 @@ export function BuildPlate3D({
     bedGroup.add(border);
 
     // Build volume wireframe box [0, bedZ]
-    const volGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(bedX, bedY, bedZ));
+    const volSourceGeo = new THREE.BoxGeometry(bedX, bedY, bedZ);
+    const volGeo = new THREE.EdgesGeometry(volSourceGeo);
+    volSourceGeo.dispose();
     const volMat = new THREE.LineBasicMaterial({
       color: theme === 'dark' ? '#363A45' : '#C3C8D4',
       transparent: true,
@@ -1428,6 +1582,7 @@ export function BuildPlate3D({
     setMeshError(null);
 
     if (!jobId || currentParts.length === 0) {
+      setLoadingMesh(false);
       transformControlsRef.current?.detach();
       if (scaleGizmoRef.current) {
         scaleGizmoRef.current.endDrag();
@@ -1435,6 +1590,7 @@ export function BuildPlate3D({
       }
       layOverlayRef.current?.dispose();
       layBuiltKeyRef.current = null;
+      layScaleStaleRef.current = false;
       setFacetCount(0);
       setBuildingLayOverlay(false);
       lastSummarySigRef.current = '';
@@ -1454,12 +1610,14 @@ export function BuildPlate3D({
 
     const missingParts = currentParts.filter((p) => !partInstancesRef.current.has(p.id));
     if (missingParts.length === 0) {
+      setLoadingMesh(false);
       syncAllPartTransforms();
       configureGizmoForTool(activeToolRef.current);
       return;
     }
 
     let cancelled = false;
+    const startedInFlight: Array<[string, Promise<CachedGeometryEntry>]> = [];
     setLoadingMesh(true);
 
     const fetchGeometry = (meshUrl: string, cacheKey: string): Promise<CachedGeometryEntry> => {
@@ -1471,6 +1629,9 @@ export function BuildPlate3D({
 
       const promise = (async () => {
         const buffer = await api.fetchPartMeshBuffer(meshUrl);
+        if (cancelled) {
+          throw new Error('Cancelled');
+        }
         const loader = new STLLoader();
         const geometry = loader.parse(buffer);
         if (!geometry.getAttribute('normal')) {
@@ -1484,6 +1645,10 @@ export function BuildPlate3D({
         const meshCenterOffset = new THREE.Vector3(-rawCenter.x, -rawCenter.y, -rawCenter.z);
         const boundsVerts = extractFastBoundsVertices(geometry);
         const entry: CachedGeometryEntry = { geometry, meshCenterOffset, boundsVerts };
+        if (cancelled) {
+          geometry.dispose();
+          throw new Error('Cancelled');
+        }
         geometryCacheRef.current.set(cacheKey, entry);
         return entry;
       })().finally(() => {
@@ -1491,6 +1656,7 @@ export function BuildPlate3D({
       });
 
       geometryInFlightRef.current.set(cacheKey, promise);
+      startedInFlight.push([cacheKey, promise]);
       return promise;
     };
 
@@ -1550,6 +1716,11 @@ export function BuildPlate3D({
 
     return () => {
       cancelled = true;
+      for (const [ck, p] of startedInFlight) {
+        if (geometryInFlightRef.current.get(ck) === p) {
+          geometryInFlightRef.current.delete(ck);
+        }
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId, partsLoadKey]);
@@ -1558,6 +1729,7 @@ export function BuildPlate3D({
   useEffect(() => {
     layOverlayRef.current?.dispose();
     layBuiltKeyRef.current = null;
+    layScaleStaleRef.current = false;
     setFacetCount(0);
     setBuildingLayOverlay(false);
     recomputePlateBoundsAndHighlights();
@@ -1608,6 +1780,7 @@ export function BuildPlate3D({
       );
       lastBuiltScaleRef.current = curPart.transform.scale;
       layBuiltKeyRef.current = meshKey;
+      layScaleStaleRef.current = false;
       setFacetCount(layOverlayRef.current.facetCount);
       setBuildingLayOverlay(false);
       configureGizmoForTool('snap');
@@ -1641,18 +1814,32 @@ export function BuildPlate3D({
   const selectedScale = selectedPart?.transform.scale ?? 1.0;
   useEffect(() => {
     if (
-      selectedPartId !== null &&
-      partInstancesRef.current.has(selectedPartId) &&
-      layOverlayRef.current &&
-      layBuiltKeyRef.current !== null &&
-      Math.abs(selectedScale - lastBuiltScaleRef.current) > 1e-4
+      selectedPartId === null ||
+      !partInstancesRef.current.has(selectedPartId) ||
+      !layOverlayRef.current ||
+      layBuiltKeyRef.current === null
     ) {
-      layOverlayRef.current.rebuildForScale(selectedScale);
-      lastBuiltScaleRef.current = selectedScale;
-      setFacetCount(layOverlayRef.current.facetCount);
-      requestRenderRef.current();
+      return;
     }
-  }, [selectedPartId, selectedScale]);
+
+    const scaleChanged = Math.abs(selectedScale - lastBuiltScaleRef.current) > 1e-4;
+    if (workspaceMode !== 'prepare' || activeTool !== 'snap') {
+      if (scaleChanged) {
+        layScaleStaleRef.current = true;
+      }
+      return;
+    }
+
+    if (scaleChanged || layScaleStaleRef.current) {
+      layScaleStaleRef.current = false;
+      if (scaleChanged) {
+        layOverlayRef.current.rebuildForScale(selectedScale);
+        lastBuiltScaleRef.current = selectedScale;
+        setFacetCount(layOverlayRef.current.facetCount);
+        requestRenderRef.current();
+      }
+    }
+  }, [selectedPartId, selectedScale, activeTool, workspaceMode]);
 
   useEffect(() => {
     syncAllPartTransforms();
@@ -1864,6 +2051,7 @@ export function BuildPlate3D({
   // Global keyboard shortcuts (Prepare: M, R, S, F, Escape | Preview: ArrowUp/Down, Space)
   useEffect(() => {
     const handleKeyDown = (ev: KeyboardEvent) => {
+      if (!isVisibleRef.current) return;
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
       const target = ev.target as HTMLElement | null;
       if (target) {
@@ -2248,6 +2436,16 @@ export function BuildPlate3D({
         {/* Full-Bleed Three.js Canvas */}
         <div ref={containerRef} className="h-full w-full touch-none select-none" />
 
+        {contextLost && (
+          <div
+            role="status"
+            className="pointer-events-auto absolute left-1/2 top-4 z-30 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-amber-500/40 bg-amber-50/95 px-3.5 py-1.5 text-xs font-medium text-amber-900 shadow-md dark:border-amber-400/30 dark:bg-amber-950/95 dark:text-amber-200"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>3D graphics context paused — restoring viewport…</span>
+          </div>
+        )}
+
         {/* Prepare Mode Overlays */}
         {workspaceMode === 'prepare' && (
           <>
@@ -2302,7 +2500,7 @@ export function BuildPlate3D({
                   </div>
                 )}
                 {overlappingPartIds.length > 0 && (
-                  <div className="pointer-events-auto inline-flex items-center gap-2.5 rounded-full border border-amber-500/40 bg-amber-50/95 px-3.5 py-1.5 text-xs font-medium text-amber-900 shadow-md backdrop-blur-md dark:border-amber-400/30 dark:bg-amber-950/90 dark:text-amber-200">
+                  <div className="pointer-events-auto inline-flex items-center gap-2.5 rounded-full border border-amber-500/40 bg-amber-50/95 px-3.5 py-1.5 text-xs font-medium text-amber-900 shadow-md dark:border-amber-400/30 dark:bg-amber-950/95 dark:text-amber-200">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                     <span>{t.workspace.overlapWarningBanner}</span>
                     {onArrange && (
@@ -2329,7 +2527,7 @@ export function BuildPlate3D({
           <div
             role="toolbar"
             aria-label={t.workspace.tabs.prepare}
-            className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-0.5 rounded-2xl border border-black/[0.08] bg-white/90 p-1 shadow-lg backdrop-blur-md dark:border-white/[0.1] dark:bg-[#15171C]/90"
+            className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-0.5 rounded-2xl border border-black/[0.08] bg-white/95 p-1 shadow-lg dark:border-white/[0.1] dark:bg-[#14161B]/95"
           >
             <div role="group" aria-label={t.workspace.tabs.prepare} className="flex items-center gap-0.5">
               <button
@@ -2538,7 +2736,7 @@ export function BuildPlate3D({
           {overlayOpen &&
             activeTool !== null &&
             (activeTool === 'arrange' || selectedPart !== null) && (
-            <div className="pointer-events-auto w-max max-w-[92vw] rounded-2xl border border-black/[0.08] bg-white/90 px-3.5 py-2.5 shadow-lg backdrop-blur-md dark:border-white/[0.1] dark:bg-[#15171C]/90">
+            <div className="pointer-events-auto w-max max-w-[92vw] rounded-2xl border border-black/[0.08] bg-white/95 px-3.5 py-2.5 shadow-lg dark:border-white/[0.1] dark:bg-[#14161B]/95">
               {activeTool === 'move' && selectedPart && (
                 <div className="flex flex-wrap items-center gap-2.5">
                   <div className="flex items-center gap-1.5 rounded-xl bg-black/[0.04] px-2.5 py-1 dark:bg-white/[0.05]">
@@ -2964,7 +3162,7 @@ export function BuildPlate3D({
             {/* Stale Preview Banner */}
             {sliceStale && (
               <div className="pointer-events-none absolute left-1/2 top-4 z-20 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 justify-center">
-                <div className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-amber-500/40 bg-amber-50/95 px-3.5 py-1.5 text-xs font-medium text-amber-900 shadow-md backdrop-blur-md dark:border-amber-400/30 dark:bg-amber-950/90 dark:text-amber-200">
+                <div className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-amber-500/40 bg-amber-50/95 px-3.5 py-1.5 text-xs font-medium text-amber-900 shadow-md dark:border-amber-400/30 dark:bg-amber-950/95 dark:text-amber-200">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span>{t.workspace.tabs.previewStaleBanner}</span>
                   {onReSlice && (
@@ -3002,7 +3200,7 @@ export function BuildPlate3D({
 
             {/* Top-Left OrcaSlicer Legend & Color Scheme Card */}
             {parsedGcode && parsedGcode.layerCount > 0 && !loadingPreview && (
-              <div className="pointer-events-auto absolute left-4 top-4 z-10 w-64 rounded-2xl border border-black/[0.08] bg-white/92 shadow-lg backdrop-blur-md dark:border-white/[0.1] dark:bg-[#15171C]/92">
+              <div className="pointer-events-auto absolute left-4 top-4 z-10 w-64 rounded-2xl border border-black/[0.08] bg-white/95 shadow-lg dark:border-white/[0.1] dark:bg-[#14161B]/95">
                 <button
                   type="button"
                   onClick={() => setLegendOpen((o) => !o)}
@@ -3150,7 +3348,7 @@ export function BuildPlate3D({
 
             {/* Right-Edge Vertical Layer Slider */}
             {parsedGcode && parsedGcode.layerCount > 0 && !loadingPreview && (
-              <div className="pointer-events-auto absolute bottom-20 right-4 top-16 z-10 flex flex-col items-center gap-1.5 rounded-2xl border border-black/[0.08] bg-white/92 px-2 py-2.5 shadow-lg backdrop-blur-md dark:border-white/[0.1] dark:bg-[#15171C]/92">
+              <div className="pointer-events-auto absolute bottom-20 right-4 top-16 z-10 flex flex-col items-center gap-1.5 rounded-2xl border border-black/[0.08] bg-white/95 px-2 py-2.5 shadow-lg dark:border-white/[0.1] dark:bg-[#14161B]/95">
                 <button
                   type="button"
                   aria-label={t.workspace.preview.nextLayer}
@@ -3212,7 +3410,7 @@ export function BuildPlate3D({
 
             {/* Bottom-Center Horizontal Move Scrubber + Play/Pause */}
             {parsedGcode && parsedGcode.layerCount > 0 && !loadingPreview && (
-              <div className="pointer-events-auto absolute bottom-4 left-1/2 z-10 flex w-[min(460px,calc(100%-5.5rem))] -translate-x-1/2 items-center gap-2.5 rounded-full border border-black/[0.08] bg-white/92 px-3 py-1.5 shadow-lg backdrop-blur-md dark:border-white/[0.1] dark:bg-[#15171C]/92">
+              <div className="pointer-events-auto absolute bottom-4 left-1/2 z-10 flex w-[min(460px,calc(100%-5.5rem))] -translate-x-1/2 items-center gap-2.5 rounded-full border border-black/[0.08] bg-white/95 px-3 py-1.5 shadow-lg dark:border-white/[0.1] dark:bg-[#14161B]/95">
                 <button
                   type="button"
                   onClick={handleTogglePlay}

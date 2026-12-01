@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Resp
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
+import trimesh
 
 from app.auth import get_current_user
 from app.config import settings
@@ -59,6 +60,7 @@ from app.services.notifications import notify_job_completed
 from app.services.profiles import read_upload_bounded
 from app.services.serializers import serialize_job
 from app.services.slice_queue import SliceQueueFullError, SliceTask, slice_queue
+from app.services import slicer as slicer_service
 from app.services.slicer import (
     BoundsResult,
     MockTrimeshSlicer,
@@ -66,8 +68,7 @@ from app.services.slicer import (
     SlicerError,
     _merge_bounds,
     _validate_bed_bounds,
-    generate_preview_stl,
-    run_auto_orient,
+    run_auto_orient_with_preview,
 )
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
@@ -262,7 +263,11 @@ def _sync_parts_transforms(
         part.scale = item.scale
 
 
-def _recompute_part_bounds(part: PrintJobPart, geom: MockTrimeshSlicer) -> BoundsResult:
+def _recompute_part_bounds(
+    part: PrintJobPart,
+    geom: MockTrimeshSlicer,
+    mesh: Optional[trimesh.Trimesh] = None,
+) -> BoundsResult:
     _, bounds = geom.apply_transform(
         oriented_stl_path=Path(part.oriented_stl_path),
         pos_x_mm=part.pos_x_mm,
@@ -272,6 +277,7 @@ def _recompute_part_bounds(part: PrintJobPart, geom: MockTrimeshSlicer) -> Bound
         quat_z=part.quat_z,
         quat_w=part.quat_w,
         scale=part.scale,
+        mesh=mesh,
     )
     part.bbox_min_x = bounds.min_x
     part.bbox_max_x = bounds.max_x
@@ -291,9 +297,17 @@ def _apply_arrange_to_job(
 ) -> None:
     geom = MockTrimeshSlicer()
     ordered_parts = sorted(job.parts, key=lambda p: (p.sort_order, p.id))
+    mesh_cache: dict[str, trimesh.Trimesh] = {}
+    old_positions: dict[int, tuple[float, float]] = {}
     inputs: list[ArrangePartInput] = []
     for part in ordered_parts:
-        b = _recompute_part_bounds(part, geom)
+        stl_key = part.oriented_stl_path
+        cached_mesh = mesh_cache.get(stl_key)
+        if cached_mesh is None:
+            cached_mesh = slicer_service._load_mesh(Path(stl_key), process=False)
+            mesh_cache[stl_key] = cached_mesh
+        old_positions[part.id] = (part.pos_x_mm, part.pos_y_mm)
+        b = _recompute_part_bounds(part, geom, mesh=cached_mesh)
         inputs.append(
             ArrangePartInput(
                 part_id=part.id,
@@ -313,6 +327,7 @@ def _apply_arrange_to_job(
     by_part_id = {p.id: p for p in ordered_parts}
     for plc in placements:
         part = by_part_id[plc.part_id]
+        old_x, old_y = old_positions[part.id]
         part.pos_x_mm = plc.pos_x_mm
         part.pos_y_mm = plc.pos_y_mm
         if plc.rotated_90:
@@ -321,7 +336,14 @@ def _apply_arrange_to_job(
             part.quat_y = qy
             part.quat_z = qz
             part.quat_w = qw
-        _recompute_part_bounds(part, geom)
+            _recompute_part_bounds(part, geom, mesh=mesh_cache[part.oriented_stl_path])
+        else:
+            dx = plc.pos_x_mm - old_x
+            dy = plc.pos_y_mm - old_y
+            part.bbox_min_x = round(part.bbox_min_x + dx, 3)
+            part.bbox_max_x = round(part.bbox_max_x + dx, 3)
+            part.bbox_min_y = round(part.bbox_min_y + dy, 3)
+            part.bbox_max_y = round(part.bbox_max_y + dy, 3)
 
 
 def _sync_job_summary_from_parts(job: PrintJob, *, reset_slice: bool = False) -> None:
@@ -389,16 +411,16 @@ async def _ingest_uploaded_stl_part(
     original_path.write_bytes(raw_bytes)
     created_files.append(original_path)
 
+    created_files.append(oriented_path)
     try:
-        bounds = run_auto_orient(original_path, oriented_path, sys_settings)
+        bounds, has_preview = run_auto_orient_with_preview(
+            original_path, oriented_path, preview_path, sys_settings
+        )
     except SlicerError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "INVALID_STL", "message": str(exc)},
         ) from exc
-    created_files.append(oriented_path)
-
-    has_preview = generate_preview_stl(oriented_path, preview_path)
     if has_preview:
         created_files.append(preview_path)
 
@@ -445,6 +467,31 @@ def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
     return False
 
 
+def _serve_file_with_etag(
+    request: Request,
+    file_path: Path,
+    *,
+    media_type: str,
+    filename: str,
+    cache_control: str = "private, max-age=3600",
+) -> Response:
+    stat = file_path.stat()
+    etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+    headers = {
+        "Cache-Control": cache_control,
+        "ETag": etag,
+    }
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+    return FileResponse(
+        path=file_path,
+        media_type=media_type,
+        filename=filename,
+        headers=headers,
+        stat_result=stat,
+    )
+
+
 def _serve_mesh_with_etag(
     request: Request,
     oriented_stl_path: str,
@@ -462,19 +509,11 @@ def _serve_mesh_with_etag(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "MESH_NOT_FOUND", "message": "Oriented mesh file not found"},
         )
-    stat = mesh_path.stat()
-    etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
-    headers = {
-        "Cache-Control": "private, max-age=3600",
-        "ETag": etag,
-    }
-    if _etag_matches(request.headers.get("if-none-match"), etag):
-        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
-    return FileResponse(
-        path=mesh_path,
+    return _serve_file_with_etag(
+        request,
+        mesh_path,
         media_type="model/stl",
         filename=download_filename,
-        headers=headers,
     )
 
 
@@ -784,8 +823,9 @@ def reorient_job_part(
     new_oriented = job_dir / f"{token}_oriented.stl"
     new_preview = job_dir / f"{token}_preview.stl"
 
-    run_auto_orient(Path(part.original_stl_path), new_oriented, sys_settings)
-    has_preview = generate_preview_stl(new_oriented, new_preview)
+    bounds, has_preview = run_auto_orient_with_preview(
+        Path(part.original_stl_path), new_oriented, new_preview, sys_settings
+    )
 
     part.oriented_stl_path = str(new_oriented)
     part.preview_stl_path = str(new_preview) if has_preview else None
@@ -794,7 +834,12 @@ def reorient_job_part(
     part.quat_z = 0.0
     part.quat_w = 1.0
     part.scale = 1.0
-    _recompute_part_bounds(part, MockTrimeshSlicer())
+    part.bbox_min_x = round(bounds.min_x + part.pos_x_mm, 3)
+    part.bbox_max_x = round(bounds.max_x + part.pos_x_mm, 3)
+    part.bbox_min_y = round(bounds.min_y + part.pos_y_mm, 3)
+    part.bbox_max_y = round(bounds.max_y + part.pos_y_mm, 3)
+    part.bbox_min_z = bounds.min_z
+    part.bbox_max_z = bounds.max_z
 
     _sync_job_summary_from_parts(job, reset_slice=True)
     db.flush()
@@ -909,8 +954,9 @@ def reorient_job(
         token = uuid.uuid4().hex[:12]
         new_oriented = job_dir / f"{token}_oriented.stl"
         new_preview = job_dir / f"{token}_preview.stl"
-        run_auto_orient(Path(first_part.original_stl_path), new_oriented, sys_settings)
-        has_preview = generate_preview_stl(new_oriented, new_preview)
+        bounds, has_preview = run_auto_orient_with_preview(
+            Path(first_part.original_stl_path), new_oriented, new_preview, sys_settings
+        )
         first_part.oriented_stl_path = str(new_oriented)
         first_part.preview_stl_path = str(new_preview) if has_preview else None
         first_part.pos_x_mm = 0.0
@@ -920,7 +966,12 @@ def reorient_job(
         first_part.quat_z = 0.0
         first_part.quat_w = 1.0
         first_part.scale = 1.0
-        _recompute_part_bounds(first_part, MockTrimeshSlicer())
+        first_part.bbox_min_x = bounds.min_x
+        first_part.bbox_max_x = bounds.max_x
+        first_part.bbox_min_y = bounds.min_y
+        first_part.bbox_max_y = bounds.max_y
+        first_part.bbox_min_z = bounds.min_z
+        first_part.bbox_max_z = bounds.max_z
         _sync_job_summary_from_parts(job, reset_slice=True)
         db.flush()
         unlink_unreferenced_job_files(db, [old_oriented, old_preview])
@@ -928,9 +979,10 @@ def reorient_job(
         return serialize_job(db, _load_job_for_owner(db, job.id, current_user), sys_settings)
 
     oriented_path = Path(job.oriented_stl_path)
-    bounds = run_auto_orient(Path(job.original_stl_path), oriented_path, sys_settings)
     preview_path = oriented_path.parent / "preview.stl"
-    has_preview = generate_preview_stl(oriented_path, preview_path)
+    bounds, has_preview = run_auto_orient_with_preview(
+        Path(job.original_stl_path), oriented_path, preview_path, sys_settings
+    )
     if not has_preview:
         preview_path.unlink(missing_ok=True)
     job.preview_stl_path = str(preview_path) if has_preview else None
@@ -989,9 +1041,10 @@ def get_job_oriented_mesh(
 @router.get("/{job_id}/stl")
 def get_job_stl(
     job_id: int,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Stream the stored STL file for the owner, assigned teacher, or admin."""
     job = _load_job_for_read(db, job_id, current_user)
     stl_path = Path(job.oriented_stl_path) if job.oriented_stl_path else None
@@ -1002,8 +1055,9 @@ def get_job_stl(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "STL_NOT_FOUND", "message": "STL file not found"},
         )
-    return FileResponse(
-        path=stl_path,
+    return _serve_file_with_etag(
+        request,
+        stl_path,
         media_type="application/octet-stream",
         filename=job.original_filename,
     )
@@ -1012,9 +1066,10 @@ def get_job_stl(
 @router.get("/{job_id}/gcode")
 def get_job_gcode(
     job_id: int,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Stream the sliced G-code text file for the owner, assigned teacher, or admin."""
     job = _load_job_for_read(db, job_id, current_user)
     gcode_path = Path(job.sliced_output_path) if job.sliced_output_path else None
@@ -1023,8 +1078,9 @@ def get_job_gcode(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "GCODE_NOT_FOUND", "message": "Sliced G-code file not found"},
         )
-    return FileResponse(
-        path=gcode_path,
+    return _serve_file_with_etag(
+        request,
+        gcode_path,
         media_type="text/plain; charset=utf-8",
         filename=job.gcode_filename or gcode_path.name,
     )

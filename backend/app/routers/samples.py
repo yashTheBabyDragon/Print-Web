@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Request, Response, status
 
 from app.config import settings
+from app.routers.jobs import _serve_file_with_etag
 from app.schemas import SampleModelOut
 
 router = APIRouter(prefix="/api/samples", tags=["samples"])
@@ -44,7 +44,7 @@ def list_samples() -> list[SampleModelOut]:
 
 
 @router.get("/{sample_id}")
-def get_sample_stl(sample_id: str) -> FileResponse:
+def get_sample_stl(sample_id: str, request: Request) -> Response:
     """Stream raw binary STL sample model."""
     if "/" in sample_id or "\\" in sample_id or ".." in sample_id or not sample_id.lower().endswith(".stl"):
         raise HTTPException(
@@ -58,4 +58,10 @@ def get_sample_stl(sample_id: str) -> FileResponse:
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "SAMPLE_NOT_FOUND", "message": "Sample model not found"},
         )
-    return FileResponse(path=target, media_type="model/stl", filename=sample_id)
+    return _serve_file_with_etag(
+        request,
+        target,
+        media_type="model/stl",
+        filename=sample_id,
+        cache_control="public, max-age=86400",
+    )

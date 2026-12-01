@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { api, getStoredToken, setStoredToken } from '../api/client';
 import type { AuthModeResponse, RegisterResponse, UserSummary } from '../types/api';
 
@@ -45,14 +45,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     (async () => {
       try {
-        const mode = await api.getAuthMode().catch(() => null);
-        if (active && mode) setAuthMode(mode);
-        if (getStoredToken()) {
-          const me = await api.getMe().catch(() => null);
-          if (active) {
-            setUser(me);
-            if (!me) setStoredToken(null);
-          }
+        const hasToken = Boolean(getStoredToken());
+        const [mode, me] = await Promise.all([
+          api.getAuthMode().catch(() => null),
+          hasToken ? api.getMe().catch(() => null) : Promise.resolve(null),
+        ]);
+        if (!active) return;
+        if (mode) setAuthMode(mode);
+        if (hasToken) {
+          setUser(me);
+          if (!me) setStoredToken(null);
         }
       } finally {
         if (active) setLoading(false);
@@ -63,26 +65,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const login = async (identifier: string, password: string) => {
+  const login = useCallback(async (identifier: string, password: string) => {
     const res = await api.login(identifier.trim(), password);
     setStoredToken(res.access_token);
     setUser(res.user);
     return res.user;
-  };
+  }, []);
 
-  const register = async (
-    da: string,
-    name: string,
-    password: string,
-    teacherId?: number | null
-  ): Promise<RegisterResponse> => {
-    const res = await api.register(da.trim(), name.trim(), password, teacherId ?? null);
-    if (!res.pending_approval && res.access_token && res.user) {
-      setStoredToken(res.access_token);
-      setUser(res.user);
-    }
-    return res;
-  };
+  const register = useCallback(
+    async (
+      da: string,
+      name: string,
+      password: string,
+      teacherId?: number | null
+    ): Promise<RegisterResponse> => {
+      const res = await api.register(da.trim(), name.trim(), password, teacherId ?? null);
+      if (!res.pending_approval && res.access_token && res.user) {
+        setStoredToken(res.access_token);
+        setUser(res.user);
+      }
+      return res;
+    },
+    []
+  );
 
   const logout = useCallback(async () => {
     if (getStoredToken()) {
@@ -96,13 +101,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
   }, []);
 
-  return (
-    <AuthContext.Provider
-      value={{ user, authMode, loading, login, register, logout, refreshUser, setUser }}
-    >
-      {children}
-    </AuthContext.Provider>
+  const value = useMemo(
+    () => ({ user, authMode, loading, login, register, logout, refreshUser, setUser }),
+    [user, authMode, loading, login, register, logout, refreshUser]
   );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth(): AuthContextValue {

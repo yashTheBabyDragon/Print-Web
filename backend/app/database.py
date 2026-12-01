@@ -16,13 +16,13 @@ class Base(DeclarativeBase):
 
 def _build_engine(database_url: str):
     is_sqlite = database_url.startswith("sqlite")
-    connect_args = {"check_same_thread": False} if is_sqlite else {}
-    eng = create_engine(
-        database_url,
-        connect_args=connect_args,
-        pool_pre_ping=True,
-    )
     if is_sqlite:
+        eng = create_engine(
+            database_url,
+            connect_args={"check_same_thread": False},
+            pool_pre_ping=True,
+        )
+
         @event.listens_for(eng, "connect")
         def _set_sqlite_pragma(dbapi_connection, _connection_record):
             cursor = dbapi_connection.cursor()
@@ -31,7 +31,18 @@ def _build_engine(database_url: str):
             cursor.execute("PRAGMA busy_timeout=5000")
             cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.close()
-    return eng
+
+        return eng
+
+    return create_engine(
+        database_url,
+        pool_size=20,
+        max_overflow=20,
+        pool_recycle=1800,
+        pool_timeout=10,
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 5, "options": "-c statement_timeout=30000"},
+    )
 
 
 settings.ensure_directories()
@@ -164,25 +175,50 @@ def _migrate_common_columns(eng) -> None:
                 conn.execute(text("UPDATE users SET hierarchy_rank = 100 WHERE role = 'admin' AND hierarchy_rank != 100"))
                 conn.execute(text("UPDATE users SET hierarchy_rank = 0 WHERE role = 'student' AND hierarchy_rank = 50"))
         elif dialect == "postgresql":
-            conn.execute(text("ALTER TABLE print_jobs ADD COLUMN IF NOT EXISTS slice_error TEXT"))
-            conn.execute(text("ALTER TABLE print_jobs ADD COLUMN IF NOT EXISTS preview_stl_path VARCHAR(500)"))
-            conn.execute(text("ALTER TABLE print_job_parts ADD COLUMN IF NOT EXISTS preview_stl_path VARCHAR(500)"))
-            conn.execute(
-                text("ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS setup_completed BOOLEAN NOT NULL DEFAULT FALSE")
+            existing_cols = {
+                (row[0], row[1])
+                for row in conn.execute(
+                    text(
+                        "SELECT table_name, column_name "
+                        "FROM information_schema.columns "
+                        "WHERE table_schema = current_schema()"
+                    )
+                ).all()
+            }
+            pg_columns = (
+                ("print_jobs", "slice_error", "TEXT"),
+                ("print_jobs", "preview_stl_path", "VARCHAR(500)"),
+                ("print_job_parts", "preview_stl_path", "VARCHAR(500)"),
+                ("system_settings", "setup_completed", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("system_settings", "setup_token_hash", "VARCHAR(128)"),
+                ("system_settings", "setup_token_expires_at", "TIMESTAMPTZ"),
+                ("system_settings", "max_concurrent_slices", "INTEGER NOT NULL DEFAULT 2"),
+                ("printers", "is_manual", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("users", "hierarchy_rank", "INTEGER NOT NULL DEFAULT 50"),
             )
-            conn.execute(text("ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS setup_token_hash VARCHAR(128)"))
-            conn.execute(text("ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS setup_token_expires_at TIMESTAMPTZ"))
-            conn.execute(
-                text("ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS max_concurrent_slices INTEGER NOT NULL DEFAULT 2")
+            hierarchy_added = False
+            for table_name, col_name, col_def in pg_columns:
+                if (table_name, col_name) not in existing_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+                    )
+                    if table_name == "users" and col_name == "hierarchy_rank":
+                        hierarchy_added = True
+
+            needs_backfill = hierarchy_added or (
+                conn.execute(
+                    text(
+                        "SELECT 1 FROM users "
+                        "WHERE (role = 'admin' AND hierarchy_rank != 100) "
+                        "OR (role = 'student' AND hierarchy_rank = 50) "
+                        "LIMIT 1"
+                    )
+                ).first()
+                is not None
             )
-            conn.execute(
-                text("ALTER TABLE printers ADD COLUMN IF NOT EXISTS is_manual BOOLEAN NOT NULL DEFAULT FALSE")
-            )
-            conn.execute(
-                text("ALTER TABLE users ADD COLUMN IF NOT EXISTS hierarchy_rank INTEGER NOT NULL DEFAULT 50")
-            )
-            conn.execute(text("UPDATE users SET hierarchy_rank = 100 WHERE role = 'admin' AND hierarchy_rank != 100"))
-            conn.execute(text("UPDATE users SET hierarchy_rank = 0 WHERE role = 'student' AND hierarchy_rank = 50"))
+            if needs_backfill:
+                conn.execute(text("UPDATE users SET hierarchy_rank = 100 WHERE role = 'admin' AND hierarchy_rank != 100"))
+                conn.execute(text("UPDATE users SET hierarchy_rank = 0 WHERE role = 'student' AND hierarchy_rank = 50"))
 
 
 def init_db() -> None:

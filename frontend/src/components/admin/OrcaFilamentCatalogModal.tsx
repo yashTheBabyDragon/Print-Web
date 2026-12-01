@@ -24,6 +24,10 @@ export function OrcaFilamentCatalogModal({
   onError,
 }: OrcaFilamentCatalogModalProps) {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef(false);
 
@@ -63,17 +67,17 @@ export function OrcaFilamentCatalogModal({
         if (!active) return;
         const withFils = list.filter((v) => v.filament_count > 0);
         setVendors(withFils);
-        if (!withFils.some((v) => v.id === selectedVendor) && withFils.length > 0) {
-          setSelectedVendor(withFils[0].id);
-        }
+        setSelectedVendor((prev) =>
+          !withFils.some((v) => v.id === prev) && withFils.length > 0 ? withFils[0].id : prev
+        );
       })
       .catch((err) => {
-        if (active) onError(translateApiError(err, t));
+        if (active) onErrorRef.current(translateApiError(err, tRef.current));
       });
     return () => {
       active = false;
     };
-  }, [open, onError, selectedVendor, t]);
+  }, [open]);
 
   useEffect(() => {
     if (!open || !selectedVendor) return;
@@ -86,7 +90,7 @@ export function OrcaFilamentCatalogModal({
         if (active) setDetail(d);
       })
       .catch((err) => {
-        if (active) onError(translateApiError(err, t));
+        if (active) onErrorRef.current(translateApiError(err, tRef.current));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -94,7 +98,7 @@ export function OrcaFilamentCatalogModal({
     return () => {
       active = false;
     };
-  }, [open, selectedVendor, onError, t]);
+  }, [open, selectedVendor]);
 
   const filteredFilaments = useMemo(() => {
     if (!detail) return [];

@@ -7,10 +7,12 @@ import { I18nProvider, useI18n } from './i18n';
 import { Header, type ActiveTab } from './components/Header';
 import { usePrintNotifications } from './hooks/usePrintNotifications';
 import { AuthPage } from './pages/AuthPage';
-import { StudentWorkspace } from './pages/StudentWorkspace';
 import { canAccessStaffPortal } from './utils/permissions';
 import type { AuthResponse, JobDetail } from './types/api';
 
+const StudentWorkspace = lazy(() =>
+  import('./pages/StudentWorkspace').then((m) => ({ default: m.StudentWorkspace }))
+);
 const MyPrintsPage = lazy(() =>
   import('./pages/MyPrintsPage').then((m) => ({ default: m.MyPrintsPage }))
 );
@@ -130,14 +132,16 @@ function PortalShell() {
       <Header activeTab={effectiveTab} onSelectTab={setActiveTab} />
       <main className="flex-1 pb-[env(safe-area-inset-bottom)]">
         <div className={effectiveTab === 'print' ? 'block' : 'hidden'}>
-          <StudentWorkspace
-            key={user.id}
-            isVisible={effectiveTab === 'print'}
-            onNavigateMyPrints={() => setActiveTab('my-prints')}
-            draftToLoad={draftToLoad}
-            onDraftLoaded={handleDraftLoaded}
-            deletedDraftSignal={deletedDraftSignal}
-          />
+          <Suspense fallback={<FullscreenLoader label={t.common.loading} />}>
+            <StudentWorkspace
+              key={user.id}
+              isVisible={effectiveTab === 'print'}
+              onNavigateMyPrints={() => setActiveTab('my-prints')}
+              draftToLoad={draftToLoad}
+              onDraftLoaded={handleDraftLoaded}
+              deletedDraftSignal={deletedDraftSignal}
+            />
+          </Suspense>
         </div>
         <Suspense fallback={<FullscreenLoader label={t.common.loading} />}>
           {effectiveTab === 'my-prints' && (
