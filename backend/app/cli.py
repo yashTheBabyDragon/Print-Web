@@ -16,7 +16,7 @@ from sqlalchemy import func, select, text
 from app import database
 from app.auth import hash_password
 from app.config import settings
-from app.models import User
+from app.models import SystemSettings, User
 from app.routers.setup import probe_orca_cli
 from app.services.budget import get_system_settings
 from app.services.fdm_monster import FdmMonsterError, LiveFdmMonsterAdapter
@@ -123,18 +123,18 @@ def _cmd_check_health(_args: argparse.Namespace) -> int:
     fdm_key = ""
 
     try:
-        database.init_db()
         with database.SessionLocal() as db:
             db.execute(text("SELECT 1"))
             db_ok = True
             admin_count = int(
                 db.scalar(select(func.count(User.id)).where(User.role == "admin")) or 0
             )
-            sys_settings = get_system_settings(db)
-            orca_path_cfg = sys_settings.orca_cli_path
-            fdm_mode = sys_settings.fdm_monster_mode if settings.dev_seed else "live"
-            fdm_url = sys_settings.fdm_monster_url
-            fdm_key = sys_settings.fdm_monster_api_key or ""
+            sys_settings = db.get(SystemSettings, 1)
+            if sys_settings is not None:
+                orca_path_cfg = sys_settings.orca_cli_path
+                fdm_mode = sys_settings.fdm_monster_mode if settings.dev_seed else "live"
+                fdm_url = sys_settings.fdm_monster_url
+                fdm_key = sys_settings.fdm_monster_api_key or ""
     except Exception as exc:
         print(f"Database: ERROR ({exc})")
         return 1

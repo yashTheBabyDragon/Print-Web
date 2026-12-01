@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { fr, type Translations } from './fr';
 import { en } from './en';
 
@@ -26,12 +26,16 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.lang = lang;
   }, [lang]);
 
-  const setLang = (next: Language) => setLangState(next);
-  const toggleLang = () => setLangState((prev) => (prev === 'fr' ? 'en' : 'fr'));
+  const setLang = useCallback((next: Language) => setLangState(next), []);
+  const toggleLang = useCallback(
+    () => setLangState((prev) => (prev === 'fr' ? 'en' : 'fr')),
+    []
+  );
   const t = lang === 'fr' ? fr : en;
+  const value = useMemo(() => ({ lang, setLang, toggleLang, t }), [lang, setLang, toggleLang, t]);
 
   return (
-    <I18nContext.Provider value={{ lang, setLang, toggleLang, t }}>
+    <I18nContext.Provider value={value}>
       {children}
     </I18nContext.Provider>
   );

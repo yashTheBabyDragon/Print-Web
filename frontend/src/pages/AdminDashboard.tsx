@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -29,12 +29,36 @@ import type {
 } from '../types/api';
 import { translateApiError } from '../utils/errors';
 import { hasAnyPermission, hasPermission, PERMISSIONS } from '../utils/permissions';
-import { AdminApprovalsTab } from '../components/admin/AdminApprovalsTab';
-import { AdminFilamentsProfilesTab } from '../components/admin/AdminFilamentsProfilesTab';
-import { AdminPrintersTab } from '../components/admin/AdminPrintersTab';
-import { AdminSettingsTab } from '../components/admin/AdminSettingsTab';
-import { AdminStudentsTab } from '../components/admin/AdminStudentsTab';
-import { AdminTeachersTab } from '../components/admin/AdminTeachersTab';
+const AdminApprovalsTab = lazy(() =>
+  import('../components/admin/AdminApprovalsTab').then((m) => ({
+    default: m.AdminApprovalsTab,
+  }))
+);
+const AdminFilamentsProfilesTab = lazy(() =>
+  import('../components/admin/AdminFilamentsProfilesTab').then((m) => ({
+    default: m.AdminFilamentsProfilesTab,
+  }))
+);
+const AdminPrintersTab = lazy(() =>
+  import('../components/admin/AdminPrintersTab').then((m) => ({
+    default: m.AdminPrintersTab,
+  }))
+);
+const AdminSettingsTab = lazy(() =>
+  import('../components/admin/AdminSettingsTab').then((m) => ({
+    default: m.AdminSettingsTab,
+  }))
+);
+const AdminStudentsTab = lazy(() =>
+  import('../components/admin/AdminStudentsTab').then((m) => ({
+    default: m.AdminStudentsTab,
+  }))
+);
+const AdminTeachersTab = lazy(() =>
+  import('../components/admin/AdminTeachersTab').then((m) => ({
+    default: m.AdminTeachersTab,
+  }))
+);
 
 type AdminTabId =
   | 'printers'
@@ -351,7 +375,14 @@ export function AdminDashboard({ onGoToPrint }: AdminDashboardProps = {}) {
                 {t.common.loading}
               </div>
             ) : (
-              <>
+              <Suspense
+                fallback={
+                  <div className="studio-surface flex items-center justify-center gap-2 py-16 text-sm text-[#5B616E] dark:text-[#9399A6]">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#00A7D9]" />
+                    {t.common.loading}
+                  </div>
+                }
+              >
                 {effectiveTab === 'printers' && (canViewPrinters || canViewProfiles) && (
                   <AdminPrintersTab
                     printers={printers}
@@ -424,7 +455,7 @@ export function AdminDashboard({ onGoToPrint }: AdminDashboardProps = {}) {
                     onError={setError}
                   />
                 )}
-              </>
+              </Suspense>
             )}
           </div>
         </div>

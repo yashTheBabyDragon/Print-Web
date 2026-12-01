@@ -60,7 +60,6 @@ html:not(.dark) {
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text',
       'Plus Jakarta Sans', 'Segoe UI', system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
   }
 
   .tabular-nums {

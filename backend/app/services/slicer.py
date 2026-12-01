@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -96,10 +97,10 @@ def _merge_bounds(bounds_list: list[BoundsResult]) -> BoundsResult:
     )
 
 
-def _load_mesh(stl_path: Path) -> trimesh.Trimesh:
+def _load_mesh(stl_path: Path, *, process: bool = True) -> trimesh.Trimesh:
     """Load an STL file as a single Trimesh instance, validating non-empty geometry."""
     try:
-        loaded = trimesh.load(str(stl_path), file_type="stl", force="mesh", process=True)
+        loaded = trimesh.load(str(stl_path), file_type="stl", force="mesh", process=process)
     except Exception as exc:
         raise SlicerError(f"Unable to parse STL file: {exc}") from exc
 
@@ -178,14 +179,15 @@ def _cluster_mesh_grid(
     q = np.floor((verts - b_min) / cell_size).astype(np.int64)
     stride = int(grid_res) + 4
     keys = q[:, 0] + stride * (q[:, 1] + stride * q[:, 2])
-    _, _, inverse = np.unique(keys, return_index=True, return_inverse=True)
+    _, inverse = np.unique(keys, return_inverse=True)
     n_clusters = int(inverse.max()) + 1 if len(inverse) else 0
     if n_clusters == 0:
         return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)
 
-    sums = np.zeros((n_clusters, 3), dtype=np.float64)
     counts = np.bincount(inverse, minlength=n_clusters).astype(np.float64)
-    np.add.at(sums, inverse, verts)
+    sums = np.empty((n_clusters, 3), dtype=np.float64)
+    for ax in range(3):
+        sums[:, ax] = np.bincount(inverse, weights=verts[:, ax], minlength=len(counts))
     cluster_verts = sums / counts[:, None]
 
     mapped = inverse[faces]
@@ -216,9 +218,11 @@ def generate_preview_stl(
     preview_stl_path: Path,
     max_faces: int = 120000,
     target_faces: int = 60000,
+    mesh: Optional[trimesh.Trimesh] = None,
 ) -> bool:
     """Generate a lightweight preview STL via vectorized grid clustering when faces exceed max_faces."""
-    mesh = _load_mesh(oriented_stl_path)
+    if mesh is None:
+        mesh = _load_mesh(oriented_stl_path, process=False)
     face_count = len(mesh.faces)
     if face_count <= max_faces:
         return False
@@ -691,43 +695,46 @@ class MockTrimeshSlicer:
             hull = mesh.convex_hull
             if len(hull.faces) == 0:
                 return None
-            normals = hull.face_normals
-            areas = hull.area_faces
-            centers = hull.triangles_center
+            normals = np.asarray(hull.face_normals, dtype=np.float64)
+            areas = np.asarray(hull.area_faces, dtype=np.float64)
+            centers = np.asarray(hull.triangles_center, dtype=np.float64)
 
             # Group coplanar faces on the convex hull by quantized normal + plane offset
-            groups: dict[tuple[int, int, int, int], list[int]] = {}
-            for idx in range(len(hull.faces)):
-                n = normals[idx]
-                offset = float(np.dot(n, centers[idx]))
-                key = (
-                    int(round(float(n[0]) * 200)),
-                    int(round(float(n[1]) * 200)),
-                    int(round(float(n[2]) * 200)),
-                    int(round(offset * 10)),
+            offsets = (normals * centers).sum(axis=1)
+            keys = np.empty((len(normals), 4), dtype=np.int64)
+            keys[:, :3] = np.rint(normals * 200.0).astype(np.int64)
+            keys[:, 3] = np.rint(offsets * 10.0).astype(np.int64)
+
+            key_view = keys.view(np.dtype((np.void, keys.dtype.itemsize * 4))).ravel()
+            _, inverse = np.unique(key_view, return_inverse=True)
+            n_groups = int(inverse.max()) + 1
+
+            group_areas = np.bincount(inverse, weights=areas, minlength=n_groups)
+            weighted_normals = np.empty((n_groups, 3), dtype=np.float64)
+            for ax in range(3):
+                weighted_normals[:, ax] = np.bincount(
+                    inverse, weights=normals[:, ax] * areas, minlength=n_groups
                 )
-                groups.setdefault(key, []).append(idx)
 
-            candidates: list[tuple[float, np.ndarray]] = []
-            for idxs in groups.values():
-                group_area = float(np.sum(areas[idxs]))
-                avg_normal = np.average(normals[idxs], axis=0, weights=areas[idxs])
-                norm_len = float(np.linalg.norm(avg_normal))
-                if norm_len < 1e-8:
-                    continue
-                candidates.append((group_area, avg_normal / norm_len))
-
-            if not candidates:
+            positive_area = group_areas > 0.0
+            if not np.any(positive_area):
+                return None
+            avg_normals = np.zeros_like(weighted_normals)
+            avg_normals[positive_area] = (
+                weighted_normals[positive_area] / group_areas[positive_area, None]
+            )
+            norm_lens = np.linalg.norm(avg_normals, axis=1)
+            valid = positive_area & (norm_lens >= 1e-8)
+            if not np.any(valid):
                 return None
 
-            max_area = max(area for area, _ in candidates)
-            tied = [
-                (area, normal)
-                for area, normal in candidates
-                if area >= max_area * (1.0 - 1e-3)
-            ]
+            cand_areas = group_areas[valid]
+            unit_normals = avg_normals[valid] / norm_lens[valid, None]
+
+            max_area = float(np.max(cand_areas))
+            tied_normals = unit_normals[cand_areas >= max_area * (1.0 - 1e-3)]
             # LayOnFace.cpp find_largest_plane: prefer the plane already facing most downward (-Z)
-            _, best_normal = max(tied, key=lambda item: float(-item[1][2]))
+            best_normal = tied_normals[int(np.argmax(-tied_normals[:, 2]))]
 
             down = np.array([0.0, 0.0, -1.0])
             if float(np.dot(best_normal, down)) < -1.0 + 1e-9:
@@ -737,22 +744,22 @@ class MockTrimeshSlicer:
             logger.debug("Convex-hull base orientation fallback skipped: %s", exc)
             return None
 
-    def auto_orient_stl(self, original_stl_path: Path, oriented_stl_path: Path) -> BoundsResult:
-        """Load STL, find most stable flat orientation, center XY at (0,0) with min_z=0, and export."""
-        mesh = _load_mesh(original_stl_path)
-        work = mesh.copy()
+    def _auto_orient_mesh(self, original_stl_path: Path, oriented_stl_path: Path) -> tuple[trimesh.Trimesh, BoundsResult]:
+        """Load STL, find most stable flat orientation, center XY at (0,0) with min_z=0, export, and return mesh+bounds."""
+        work = _load_mesh(original_stl_path)
 
         # Center around origin before stable pose computation for numerical stability
         work.apply_translation(-work.centroid)
         oriented = False
-        try:
-            transforms, probs = trimesh.poses.compute_stable_poses(work, n_samples=1)
-            if len(transforms) > 0:
-                best_idx = int(np.argmax(probs)) if len(probs) == len(transforms) else 0
-                work.apply_transform(transforms[best_idx])
-                oriented = True
-        except Exception as exc:
-            logger.debug("compute_stable_poses unavailable (%s); using convex-hull facet solver", exc)
+        if len(work.faces) <= 10000 and len(work.convex_hull.faces) <= 500:
+            try:
+                transforms, probs = trimesh.poses.compute_stable_poses(work, n_samples=1)
+                if len(transforms) > 0:
+                    best_idx = int(np.argmax(probs)) if len(probs) == len(transforms) else 0
+                    work.apply_transform(transforms[best_idx])
+                    oriented = True
+            except Exception as exc:
+                logger.debug("compute_stable_poses unavailable (%s); using convex-hull facet solver", exc)
 
         if not oriented:
             mat = self._find_flattest_base_transform(work)
@@ -762,7 +769,12 @@ class MockTrimeshSlicer:
         _center_xy_and_drop_z(work, target_x=0.0, target_y=0.0)
         oriented_stl_path.parent.mkdir(parents=True, exist_ok=True)
         work.export(str(oriented_stl_path), file_type="stl")
-        return _extract_bounds(work)
+        return work, _extract_bounds(work)
+
+    def auto_orient_stl(self, original_stl_path: Path, oriented_stl_path: Path) -> BoundsResult:
+        """Load STL, find most stable flat orientation, center XY at (0,0) with min_z=0, and export."""
+        _, bounds = self._auto_orient_mesh(original_stl_path, oriented_stl_path)
+        return bounds
 
     def apply_transform(
         self,
@@ -774,9 +786,11 @@ class MockTrimeshSlicer:
         quat_z: float,
         quat_w: float,
         scale: float,
+        mesh: Optional[trimesh.Trimesh] = None,
     ) -> tuple[trimesh.Trimesh, BoundsResult]:
         """Apply student scale, quaternion rotation (x,y,z,w), and bed XY placement with min_z=0."""
-        mesh = _load_mesh(oriented_stl_path)
+        if mesh is None:
+            mesh = _load_mesh(oriented_stl_path, process=False)
         work = mesh.copy()
 
         # Center around local bounding-box center prior to scale and rotation
@@ -1969,6 +1983,49 @@ class OrcaSlicerCliAdapter:
             bed_offset_xy=bed_offset_xy,
         )
 
+    @staticmethod
+    def _atomic_copy_stream(src_stream: Any, output_gcode_path: Path) -> None:
+        """Stream a binary file-like object to a sibling temp file and atomically replace target."""
+        output_gcode_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=output_gcode_path.parent,
+                prefix=f".{output_gcode_path.stem}_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                shutil.copyfileobj(src_stream, tmp_file, length=1024 * 1024)
+            os.replace(tmp_path, output_gcode_path)
+        except BaseException:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _write_gcode_from_output_dir(self, out_dir: Path, output_gcode_path: Path) -> None:
+        """Stream produced G-code from *.gcode or *.gcode.3mf atomically into output_gcode_path."""
+        gcodes = sorted(p for p in out_dir.rglob("*.gcode") if p.is_file())
+        if gcodes:
+            with gcodes[0].open("rb") as src:
+                self._atomic_copy_stream(src, output_gcode_path)
+            return
+
+        gcode_3mfs = sorted(p for p in out_dir.rglob("*.gcode.3mf") if p.is_file())
+        for archive_path in gcode_3mfs:
+            try:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    entries = sorted(n for n in zf.namelist() if n.lower().endswith(".gcode"))
+                    if entries:
+                        with zf.open(entries[0], "r") as src:
+                            self._atomic_copy_stream(src, output_gcode_path)
+                        return
+            except Exception as exc:
+                logger.warning("Failed reading .gcode.3mf archive %s: %s", archive_path, exc)
+
+        raise SlicerError("OrcaSlicer completed without producing a .gcode or .gcode.3mf file")
+
     def _extract_gcode_from_output_dir(self, out_dir: Path) -> bytes:
         """Extract produced G-code bytes from either *.gcode or *.gcode.3mf output."""
         gcodes = sorted(p for p in out_dir.rglob("*.gcode") if p.is_file())
@@ -1987,22 +2044,30 @@ class OrcaSlicerCliAdapter:
 
         raise SlicerError("OrcaSlicer completed without producing a .gcode or .gcode.3mf file")
 
-    def _parse_orca_gcode_metrics(self, gcode_path: Path) -> tuple[float, int, int]:
-        """Parse filament grams, estimated minutes, and layer count from OrcaSlicer G-code comments."""
-        text = gcode_path.read_text(encoding="utf-8", errors="ignore")
+    _HEAD_TAIL_THRESHOLD_BYTES = 131072
+    _HEAD_TAIL_CHUNK_BYTES = 65536
+
+    @staticmethod
+    def _parse_metrics_from_text(text: str) -> tuple[float, int, int, bool, bool, bool]:
+        """Parse metrics and track which fields were matched."""
         grams = 10.0
         minutes = 30
         layers = 50
+        found_grams = False
+        found_minutes = False
+        found_layers = False
 
         m_total_grams = re.search(r";\s*total filament used \[g\]\s*=\s*([0-9]+(?:\.[0-9]+)?)", text)
         if m_total_grams:
             grams = round(float(m_total_grams.group(1)), 2)
+            found_grams = True
         else:
             m_grams = re.search(r";\s*filament used \[g\]\s*=\s*([^\r\n]+)", text)
             if m_grams:
                 vals = [float(x) for x in re.findall(r"[0-9]+(?:\.[0-9]+)?", m_grams.group(1))]
                 if vals:
                     grams = round(sum(vals), 2)
+                    found_grams = True
 
         m_time = re.search(r";\s*estimated printing time.*?=\s*(.+)", text)
         if m_time:
@@ -2012,11 +2077,31 @@ class OrcaSlicerCliAdapter:
             mins = sum(int(x) for x in re.findall(r"(\d+)m", raw))
             secs = sum(int(x) for x in re.findall(r"(\d+)s", raw))
             minutes = max(1, days * 1440 + hrs * 60 + mins + (1 if secs >= 30 else 0))
+            found_minutes = True
 
         m_layers = re.search(r";\s*total layer(?:s)?\s*(?:number|count)\s*[:=]\s*(\d+)", text, re.IGNORECASE)
         if m_layers:
             layers = max(1, int(m_layers.group(1)))
+            found_layers = True
 
+        return grams, minutes, layers, found_grams, found_minutes, found_layers
+
+    def _parse_orca_gcode_metrics(self, gcode_path: Path) -> tuple[float, int, int]:
+        """Parse filament grams, estimated minutes, and layer count from OrcaSlicer G-code comments."""
+        file_size = gcode_path.stat().st_size
+        if file_size > self._HEAD_TAIL_THRESHOLD_BYTES:
+            chunk = self._HEAD_TAIL_CHUNK_BYTES
+            with gcode_path.open("rb") as fh:
+                head = fh.read(chunk)
+                fh.seek(-chunk, os.SEEK_END)
+                tail = fh.read(chunk)
+            sample_text = (head + b"\n" + tail).decode("utf-8", errors="ignore")
+            grams, minutes, layers, got_g, got_m, got_l = self._parse_metrics_from_text(sample_text)
+            if got_g and got_m and got_l:
+                return grams, minutes, layers
+
+        text = gcode_path.read_text(encoding="utf-8", errors="ignore")
+        grams, minutes, layers, _, _, _ = self._parse_metrics_from_text(text)
         return grams, minutes, layers
 
     def auto_orient_stl(self, original_stl_path: Path, oriented_stl_path: Path) -> BoundsResult:
@@ -2082,7 +2167,6 @@ class OrcaSlicerCliAdapter:
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
-            baked_stl = tmp_path / "transformed.stl"
             input_3mf = tmp_path / "job.3mf"
             out_dir = tmp_path / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -2104,11 +2188,10 @@ class OrcaSlicerCliAdapter:
             )
 
             bed_center = self._get_printable_area_center(printer, machine_data)
-            transformed.export(str(baked_stl), file_type="stl")
-            self._package_single_color_3mf(
-                baked_stl,
+            self._package_plate_3mf(
+                [(transformed, slot.slot_index)],
                 input_3mf,
-                slot.slot_index,
+                is_multicolor=False,
                 bed_offset_xy=bed_center,
             )
             cmd = self.build_slice_command(
@@ -2128,9 +2211,7 @@ class OrcaSlicerCliAdapter:
             except subprocess.CalledProcessError as exc:
                 raise SlicerError(f"OrcaSlicer slice failed: {exc.stderr or exc.stdout}") from exc
 
-            gcode_bytes = self._extract_gcode_from_output_dir(out_dir)
-            output_gcode_path.parent.mkdir(parents=True, exist_ok=True)
-            output_gcode_path.write_bytes(gcode_bytes)
+            self._write_gcode_from_output_dir(out_dir, output_gcode_path)
 
         grams, minutes, layers = self._parse_orca_gcode_metrics(output_gcode_path)
         return SliceResult(
@@ -2293,9 +2374,7 @@ class OrcaSlicerCliAdapter:
             except subprocess.CalledProcessError as exc:
                 raise SlicerError(f"OrcaSlicer slice failed: {exc.stderr or exc.stdout}") from exc
 
-            gcode_bytes = self._extract_gcode_from_output_dir(out_dir)
-            output_gcode_path.parent.mkdir(parents=True, exist_ok=True)
-            output_gcode_path.write_bytes(gcode_bytes)
+            self._write_gcode_from_output_dir(out_dir, output_gcode_path)
 
         grams, minutes, layers = self._parse_orca_gcode_metrics(output_gcode_path)
         return SliceResult(
@@ -2350,6 +2429,27 @@ def run_auto_orient(
 ) -> BoundsResult:
     """Auto-orient an uploaded STL using fast pure-Python orientation (never blocks on Orca GUI)."""
     return MockTrimeshSlicer().auto_orient_stl(original_stl_path, oriented_stl_path)
+
+
+def run_auto_orient_with_preview(
+    original_stl_path: Path,
+    oriented_stl_path: Path,
+    preview_stl_path: Path,
+    sys_settings: Optional[SystemSettings] = None,
+    *,
+    max_faces: int = 120000,
+    target_faces: int = 60000,
+) -> tuple[BoundsResult, bool]:
+    """Auto-orient STL and generate preview STL using the in-memory oriented mesh."""
+    mesh, bounds = MockTrimeshSlicer()._auto_orient_mesh(original_stl_path, oriented_stl_path)
+    has_preview = generate_preview_stl(
+        oriented_stl_path,
+        preview_stl_path,
+        max_faces=max_faces,
+        target_faces=target_faces,
+        mesh=mesh,
+    )
+    return bounds, has_preview
 
 
 def run_slice(

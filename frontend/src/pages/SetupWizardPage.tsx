@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -39,6 +39,8 @@ export function SetupWizardPage({
 }: SetupWizardPageProps) {
   const { theme, toggleTheme } = useTheme();
   const { lang, toggleLang, t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [loadingStatus, setLoadingStatus] = useState(true);
@@ -73,25 +75,22 @@ export function SetupWizardPage({
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const runOrcaTest = useCallback(
-    async (pathToTest: string, token: string | null) => {
-      setTestingOrca(true);
-      try {
-        const res = await api.testSetupOrcaSlicer(pathToTest, token);
-        setOrcaResult(res);
-      } catch (err) {
-        setOrcaResult({
-          ok: false,
-          path: pathToTest,
-          version: null,
-          detail: translateApiError(err, t),
-        });
-      } finally {
-        setTestingOrca(false);
-      }
-    },
-    [t]
-  );
+  const runOrcaTest = useCallback(async (pathToTest: string, token: string | null) => {
+    setTestingOrca(true);
+    try {
+      const res = await api.testSetupOrcaSlicer(pathToTest, token);
+      setOrcaResult(res);
+    } catch (err) {
+      setOrcaResult({
+        ok: false,
+        path: pathToTest,
+        version: null,
+        detail: translateApiError(err, tRef.current),
+      });
+    } finally {
+      setTestingOrca(false);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -126,7 +125,7 @@ export function SetupWizardPage({
           void runOrcaTest(initialOrcaPath, setupToken);
         }
       } catch (err) {
-        if (active) setStatusError(translateApiError(err, t));
+        if (active) setStatusError(translateApiError(err, tRef.current));
       } finally {
         if (active) setLoadingStatus(false);
       }
@@ -134,7 +133,7 @@ export function SetupWizardPage({
     return () => {
       active = false;
     };
-  }, [setupToken, runOrcaTest, t]);
+  }, [setupToken, runOrcaTest]);
 
   const handleTestFdm = async () => {
     setTestingFdm(true);

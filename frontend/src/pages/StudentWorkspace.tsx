@@ -22,6 +22,7 @@ import type {
   Printer,
   PrinterSlot,
   SampleModel,
+  StudentTeacher,
 } from '../types/api';
 import { translateApiError } from '../utils/errors';
 import { ApprovalModal } from '../components/ApprovalModal';
@@ -77,6 +78,8 @@ const EMPTY_BOUNDS_SUMMARY: PlateBoundsSummary = {
 };
 
 const EDITABLE_JOB_STATUSES: JobStatus[] = ['DRAFT', 'SLICED', 'SLICE_FAILED', 'REJECTED'];
+
+const EMPTY_TEACHERS: StudentTeacher[] = [];
 
 function jobToPlateParts(
   jobData: JobDetail,
@@ -184,6 +187,8 @@ export function StudentWorkspace({
   const platePartsRef = useRef<LocalPlatePart[]>([]);
   platePartsRef.current = plateParts;
   const [selectedPartId, setSelectedPartId] = useState<number | null>(null);
+  const selectedPartIdRef = useRef<number | null>(selectedPartId);
+  selectedPartIdRef.current = selectedPartId;
 
   const [supportsEnabled, setSupportsEnabled] = useState(true);
   const [boundsSummary, setBoundsSummary] = useState<PlateBoundsSummary>(EMPTY_BOUNDS_SUMMARY);
@@ -474,56 +479,59 @@ export function StudentWorkspace({
     [selectedSlotId]
   );
 
-  const handleUploadFiles = async (rawFiles: File[]) => {
-    if (isSlicingActive || uploading || rawFiles.length === 0) return;
+  const handleUploadFiles = useCallback(
+    async (rawFiles: File[]) => {
+      if (isSlicingActive || uploading || rawFiles.length === 0) return;
 
-    const validStls = rawFiles.filter((f) => f.name.toLowerCase().endsWith('.stl'));
-    const skippedFiles = rawFiles.filter((f) => !f.name.toLowerCase().endsWith('.stl'));
+      const validStls = rawFiles.filter((f) => f.name.toLowerCase().endsWith('.stl'));
+      const skippedFiles = rawFiles.filter((f) => !f.name.toLowerCase().endsWith('.stl'));
 
-    if (skippedFiles.length > 0) {
-      setSkippedFilesWarning(skippedFiles.map((f) => f.name));
-    } else {
-      setSkippedFilesWarning(null);
-    }
-
-    if (validStls.length === 0) {
-      setError(t.errors.uploadStlOnly);
-      return;
-    }
-
-    if (!activePrinter || !selectedSlotId) {
-      setError(t.workspace.noLoadedSlot);
-      return;
-    }
-
-    const currentJob = jobRef.current;
-    const canAppend = currentJob != null && EDITABLE_JOB_STATUSES.includes(currentJob.status);
-
-    setError(null);
-    setSuccessMsg(null);
-    setUploading(true);
-    try {
-      if (canAppend) {
-        const updated = await api.addJobParts(currentJob.id, validStls, {
-          slotId: selectedSlotId,
-          autoArrange: true,
-          spacingMm: 6,
-        });
-        syncAfterPlateMutation(updated, { selectLast: true });
+      if (skippedFiles.length > 0) {
+        setSkippedFilesWarning(skippedFiles.map((f) => f.name));
       } else {
-        const created = await api.uploadJobs(validStls, activePrinter.id, selectedSlotId, {
-          autoArrange: true,
-          spacingMm: 6,
-        });
-        setSupportsEnabled(true);
-        syncAfterPlateMutation(created, { bumpAll: true });
+        setSkippedFilesWarning(null);
       }
-    } catch (err) {
-      setError(translateApiError(err, t));
-    } finally {
-      setUploading(false);
-    }
-  };
+
+      if (validStls.length === 0) {
+        setError(t.errors.uploadStlOnly);
+        return;
+      }
+
+      if (!activePrinter || !selectedSlotId) {
+        setError(t.workspace.noLoadedSlot);
+        return;
+      }
+
+      const currentJob = jobRef.current;
+      const canAppend = currentJob != null && EDITABLE_JOB_STATUSES.includes(currentJob.status);
+
+      setError(null);
+      setSuccessMsg(null);
+      setUploading(true);
+      try {
+        if (canAppend) {
+          const updated = await api.addJobParts(currentJob.id, validStls, {
+            slotId: selectedSlotId,
+            autoArrange: true,
+            spacingMm: 6,
+          });
+          syncAfterPlateMutation(updated, { selectLast: true });
+        } else {
+          const created = await api.uploadJobs(validStls, activePrinter.id, selectedSlotId, {
+            autoArrange: true,
+            spacingMm: 6,
+          });
+          setSupportsEnabled(true);
+          syncAfterPlateMutation(created, { bumpAll: true });
+        }
+      } catch (err) {
+        setError(translateApiError(err, t));
+      } finally {
+        setUploading(false);
+      }
+    },
+    [activePrinter, isSlicingActive, selectedSlotId, syncAfterPlateMutation, t, uploading]
+  );
 
   const handleLoadSample = async () => {
     if (!selectedSampleId || isSlicingActive || uploading) return;
@@ -539,89 +547,106 @@ export function StudentWorkspace({
     }
   };
 
-  const handleReorientPart = async (partId: number) => {
-    if (!job || isSlicingActive || isAlreadySubmitted) return;
-    setError(null);
-    setReorienting(true);
-    try {
-      const updated =
-        job.parts && job.parts.length > 0
-          ? await api.reorientJobPart(job.id, partId)
-          : await api.reorientJob(job.id);
-      syncAfterPlateMutation(updated, {
-        preferredSelectedPartId: partId,
-        bumpedPartId: partId,
-      });
-    } catch (err) {
-      setError(translateApiError(err, t));
-    } finally {
-      setReorienting(false);
-    }
-  };
-
-  const handleArrange = async (opts: { spacingMm: number; allowRotation: boolean }) => {
-    if (!job || isSlicingActive || isAlreadySubmitted) return;
-    setError(null);
-    setSuccessMsg(null);
-    setArranging(true);
-    try {
-      const updated = await api.arrangeJob(job.id, {
-        printer_id: activePrinter?.id,
-        spacing_mm: opts.spacingMm,
-        allow_rotation: opts.allowRotation,
-        parts: toPartSyncPayload(platePartsRef.current),
-      });
-      syncAfterPlateMutation(updated, {
-        preferredSelectedPartId: selectedPartId,
-      });
-    } catch (err) {
-      setError(translateApiError(err, t));
-    } finally {
-      setArranging(false);
-    }
-  };
-
-  const handleClonePart = async (partId: number, count: number) => {
-    if (!job || isSlicingActive || isAlreadySubmitted) return;
-    setError(null);
-    setSuccessMsg(null);
-    setCloning(true);
-    try {
-      const updated = await api.cloneJobPart(job.id, partId, {
-        count,
-        auto_arrange: true,
-        spacing_mm: 6,
-        parts: toPartSyncPayload(platePartsRef.current),
-      });
-      syncAfterPlateMutation(updated, { selectLast: true });
-    } catch (err) {
-      setError(translateApiError(err, t));
-    } finally {
-      setCloning(false);
-    }
-  };
-
-  const handleDeletePart = async (partId: number) => {
-    if (!job || isSlicingActive || isAlreadySubmitted) return;
-    setError(null);
-    setSuccessMsg(null);
-    setDeletingPartId(partId);
-    try {
-      const res = await api.deleteJobPart(job.id, partId);
-      if (res.deleted_job || !res.job) {
-        resetPlateWorkspace();
-      } else {
-        const remainingPreferred = selectedPartId === partId ? null : selectedPartId;
-        syncAfterPlateMutation(res.job, {
-          preferredSelectedPartId: remainingPreferred,
+  const handleReorientPart = useCallback(
+    async (partId: number) => {
+      const currentJob = jobRef.current;
+      if (!currentJob || isSlicingActive || isAlreadySubmitted) return;
+      setError(null);
+      setReorienting(true);
+      try {
+        const updated =
+          currentJob.parts && currentJob.parts.length > 0
+            ? await api.reorientJobPart(currentJob.id, partId)
+            : await api.reorientJob(currentJob.id);
+        syncAfterPlateMutation(updated, {
+          preferredSelectedPartId: partId,
+          bumpedPartId: partId,
         });
+      } catch (err) {
+        setError(translateApiError(err, t));
+      } finally {
+        setReorienting(false);
       }
-    } catch (err) {
-      setError(translateApiError(err, t));
-    } finally {
-      setDeletingPartId(null);
-    }
-  };
+    },
+    [isAlreadySubmitted, isSlicingActive, syncAfterPlateMutation, t]
+  );
+
+  const handleArrange = useCallback(
+    async (opts: { spacingMm: number; allowRotation: boolean }) => {
+      const currentJob = jobRef.current;
+      if (!currentJob || isSlicingActive || isAlreadySubmitted) return;
+      setError(null);
+      setSuccessMsg(null);
+      setArranging(true);
+      try {
+        const updated = await api.arrangeJob(currentJob.id, {
+          printer_id: activePrinter?.id,
+          spacing_mm: opts.spacingMm,
+          allow_rotation: opts.allowRotation,
+          parts: toPartSyncPayload(platePartsRef.current),
+        });
+        syncAfterPlateMutation(updated, {
+          preferredSelectedPartId: selectedPartIdRef.current,
+        });
+      } catch (err) {
+        setError(translateApiError(err, t));
+      } finally {
+        setArranging(false);
+      }
+    },
+    [activePrinter?.id, isAlreadySubmitted, isSlicingActive, syncAfterPlateMutation, t]
+  );
+
+  const handleClonePart = useCallback(
+    async (partId: number, count: number) => {
+      const currentJob = jobRef.current;
+      if (!currentJob || isSlicingActive || isAlreadySubmitted) return;
+      setError(null);
+      setSuccessMsg(null);
+      setCloning(true);
+      try {
+        const updated = await api.cloneJobPart(currentJob.id, partId, {
+          count,
+          auto_arrange: true,
+          spacing_mm: 6,
+          parts: toPartSyncPayload(platePartsRef.current),
+        });
+        syncAfterPlateMutation(updated, { selectLast: true });
+      } catch (err) {
+        setError(translateApiError(err, t));
+      } finally {
+        setCloning(false);
+      }
+    },
+    [isAlreadySubmitted, isSlicingActive, syncAfterPlateMutation, t]
+  );
+
+  const handleDeletePart = useCallback(
+    async (partId: number) => {
+      const currentJob = jobRef.current;
+      if (!currentJob || isSlicingActive || isAlreadySubmitted) return;
+      setError(null);
+      setSuccessMsg(null);
+      setDeletingPartId(partId);
+      try {
+        const res = await api.deleteJobPart(currentJob.id, partId);
+        if (res.deleted_job || !res.job) {
+          resetPlateWorkspace();
+        } else {
+          const remainingPreferred =
+            selectedPartIdRef.current === partId ? null : selectedPartIdRef.current;
+          syncAfterPlateMutation(res.job, {
+            preferredSelectedPartId: remainingPreferred,
+          });
+        }
+      } catch (err) {
+        setError(translateApiError(err, t));
+      } finally {
+        setDeletingPartId(null);
+      }
+    },
+    [isAlreadySubmitted, isSlicingActive, resetPlateWorkspace, syncAfterPlateMutation, t]
+  );
 
   const handleClearPlate = async () => {
     if (!job || isSlicingActive) return;
@@ -654,16 +679,18 @@ export function StudentWorkspace({
     [isAlreadySubmitted, isSlicingActive]
   );
 
-  const handleSlice = async () => {
-    if (!job || !activePrinter || !selectedSlotId || plateParts.length === 0) return;
-    const primaryPart = plateParts[0];
+  const handleSlice = useCallback(async () => {
+    const currentJob = jobRef.current;
+    const currentParts = platePartsRef.current;
+    if (!currentJob || !activePrinter || !selectedSlotId || currentParts.length === 0) return;
+    const primaryPart = currentParts[0];
     const primaryTransform = primaryPart?.transform ?? IDENTITY_TRANSFORM;
     const primarySlotId = primaryPart?.slotId || selectedSlotId;
     setError(null);
     setSuccessMsg(null);
     setSlicing(true);
     try {
-      const sliced = await api.sliceJob(job.id, {
+      const sliced = await api.sliceJob(currentJob.id, {
         printer_id: activePrinter.id,
         slot_id: primarySlotId,
         pos_x_mm: primaryTransform.posX,
@@ -674,7 +701,7 @@ export function StudentWorkspace({
         quat_w: primaryTransform.quatW,
         scale: primaryTransform.scale,
         supports_enabled: supportsEnabled,
-        parts: toPartSyncPayload(plateParts),
+        parts: toPartSyncPayload(currentParts),
       });
       setJob(sliced);
       if (sliced.status === 'SLICED') {
@@ -691,7 +718,42 @@ export function StudentWorkspace({
     } finally {
       setSlicing(false);
     }
-  };
+  }, [activePrinter, selectedSlotId, supportsEnabled, t]);
+
+  const handleDropFiles = useCallback(
+    (files: File[]) => {
+      void handleUploadFiles(files);
+    },
+    [handleUploadFiles]
+  );
+
+  const handleArrangePlate = useCallback(
+    (opts: { spacingMm: number; allowRotation: boolean }) => {
+      void handleArrange(opts);
+    },
+    [handleArrange]
+  );
+
+  const handleClonePlatePart = useCallback(
+    (partId: number, count: number) => {
+      void handleClonePart(partId, count);
+    },
+    [handleClonePart]
+  );
+
+  const handleDeletePlatePart = useCallback(
+    (partId: number) => {
+      void handleDeletePart(partId);
+    },
+    [handleDeletePart]
+  );
+
+  const handleReorientPlatePart = useCallback(
+    (partId: number) => {
+      void handleReorientPart(partId);
+    },
+    [handleReorientPart]
+  );
 
   const handleDownloadGcode = async () => {
     if (!job) return;
@@ -772,6 +834,8 @@ export function StudentWorkspace({
     });
   }, [activePrinter, activeSlot, plateParts]);
 
+  const partSlotKey = plateParts.map((p) => p.slotId).join(',');
+
   const extruderColors = useMemo(() => {
     const map: Record<number, string> = {};
     if (activePrinter) {
@@ -780,15 +844,17 @@ export function StudentWorkspace({
           map[Math.max(0, slot.slot_index - 1)] = slot.color_hex;
         }
       }
-    }
-    for (const part of plateParts) {
-      const slot = activePrinter?.slots.find((s) => s.id === part.slotId);
-      if (slot?.color_hex) {
-        map[Math.max(0, slot.slot_index - 1)] = slot.color_hex;
+      if (partSlotKey) {
+        for (const rawId of partSlotKey.split(',')) {
+          const slot = activePrinter.slots.find((s) => s.id === Number(rawId));
+          if (slot?.color_hex) {
+            map[Math.max(0, slot.slot_index - 1)] = slot.color_hex;
+          }
+        }
       }
     }
     return map;
-  }, [activePrinter, plateParts]);
+  }, [activePrinter, partSlotKey]);
 
   const usedSlotDetails = useMemo(() => {
     if (!activePrinter || plateParts.length === 0) return [] as PrinterSlot[];
@@ -1518,13 +1584,13 @@ export function StudentWorkspace({
           onSelectPart={setSelectedPartId}
           onPartTransformChange={handlePartTransformChange}
           onPlateBoundsChange={setBoundsSummary}
-          onDropFiles={(files) => void handleUploadFiles(files)}
-          onArrange={(opts) => void handleArrange(opts)}
+          onDropFiles={handleDropFiles}
+          onArrange={handleArrangePlate}
           arranging={arranging}
-          onClonePart={(partId, count) => void handleClonePart(partId, count)}
+          onClonePart={handleClonePlatePart}
           cloning={cloning}
-          onDeletePart={(partId) => void handleDeletePart(partId)}
-          onReorientPart={(partId) => void handleReorientPart(partId)}
+          onDeletePart={handleDeletePlatePart}
+          onReorientPart={handleReorientPlatePart}
           reorienting={reorienting}
           extruderColors={extruderColors}
           isVisible={isVisible}
@@ -1543,15 +1609,17 @@ export function StudentWorkspace({
         />
       </div>
 
-      <ApprovalModal
-        open={approvalModalOpen}
-        onClose={() => setApprovalModalOpen(false)}
-        onSubmit={handleRequestApproval}
-        submitting={submitting}
-        exceedsGramsBy={job?.budget_check?.exceeds_grams_by ?? 0}
-        exceedsMinutesBy={job?.budget_check?.exceeds_minutes_by ?? 0}
-        teachers={user?.teachers ?? []}
-      />
+      {approvalModalOpen && (
+        <ApprovalModal
+          open={approvalModalOpen}
+          onClose={() => setApprovalModalOpen(false)}
+          onSubmit={handleRequestApproval}
+          submitting={submitting}
+          exceedsGramsBy={job?.budget_check?.exceeds_grams_by ?? 0}
+          exceedsMinutesBy={job?.budget_check?.exceeds_minutes_by ?? 0}
+          teachers={user?.teachers ?? EMPTY_TEACHERS}
+        />
+      )}
     </div>
   );
 }

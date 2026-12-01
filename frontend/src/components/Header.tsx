@@ -92,7 +92,7 @@ export function Header({ activeTab, onSelectTab }: HeaderProps) {
 
   return (
     <>
-      <header className="sticky top-0 z-40 h-14 border-b border-black/[0.07] bg-white/80 backdrop-blur-md dark:border-white/[0.08] dark:bg-[#0D0E11]/80">
+      <header className="sticky top-0 z-40 h-14 border-b border-black/[0.07] bg-white/95 dark:border-white/[0.08] dark:bg-[#0D0E11]/95">
         <div className="mx-auto flex h-full max-w-[1680px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6">
           {/* Brand */}
           <button
@@ -265,7 +265,7 @@ export function Header({ activeTab, onSelectTab }: HeaderProps) {
           <div
             aria-hidden="true"
             onClick={() => setMobileMenuOpen(false)}
-            className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
+            className="absolute inset-0 bg-black/40"
           />
           <div
             role="region"
@@ -395,10 +395,12 @@ export function Header({ activeTab, onSelectTab }: HeaderProps) {
         </div>
       )}
 
-      <NotificationSettingsModal
-        open={notifModalOpen}
-        onClose={() => setNotifModalOpen(false)}
-      />
+      {notifModalOpen && (
+        <NotificationSettingsModal
+          open={notifModalOpen}
+          onClose={() => setNotifModalOpen(false)}
+        />
+      )}
     </>
   );
 }

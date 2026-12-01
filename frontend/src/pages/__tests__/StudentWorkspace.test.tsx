@@ -15,6 +15,18 @@ import { I18nProvider } from '../../i18n';
 import type { JobDetail, JobPart, Printer, UserSummary } from '../../types/api';
 import { StudentWorkspace } from '../StudentWorkspace';
 
+type CapturedBuildPlateProps = {
+  onDropFiles?: (files: File[]) => void;
+  onArrange?: (opts: { spacingMm: number; allowRotation: boolean }) => void;
+  onClonePart?: (partId: number, count: number) => void;
+  onDeletePart?: (partId: number) => void;
+  onReorientPart?: (partId: number) => void;
+  onReSlice?: () => void;
+  extruderColors?: Record<number, string>;
+};
+
+const capturedBuildPlateProps: CapturedBuildPlateProps[] = [];
+
 vi.mock('../../components/BuildPlate3D', () => ({
   BuildPlate3D: (props: {
     jobId: number | null;
@@ -28,6 +40,7 @@ vi.mock('../../components/BuildPlate3D', () => ({
     onClonePart?: (partId: number, count: number) => void;
     onDeletePart?: (partId: number) => void;
     onReorientPart?: (partId: number) => void;
+    onReSlice?: () => void;
     extruderColors?: Record<number, string>;
     workspaceMode?: WorkspaceMode;
     onWorkspaceModeChange?: (mode: WorkspaceMode) => void;
@@ -35,6 +48,15 @@ vi.mock('../../components/BuildPlate3D', () => ({
     sliceVersion?: number;
     onPreviewStateChange?: (state: PreviewStatusState) => void;
   }) => {
+    capturedBuildPlateProps.push({
+      onDropFiles: props.onDropFiles,
+      onArrange: props.onArrange,
+      onClonePart: props.onClonePart,
+      onDeletePart: props.onDeletePart,
+      onReorientPart: props.onReorientPart,
+      onReSlice: props.onReSlice,
+      extruderColors: props.extruderColors,
+    });
     const { jobId, sliceVersion, onPreviewStateChange } = props;
     useEffect(() => {
       if (jobId && sliceVersion && sliceVersion > 0) {
@@ -289,6 +311,7 @@ function renderWorkspace() {
 
 describe('StudentWorkspace Prepare / Preview & Multi-STL plate flows', () => {
   beforeEach(() => {
+    capturedBuildPlateProps.length = 0;
     localStorage.clear();
     localStorage.setItem('printweb_lang', 'en');
     localStorage.setItem('printweb_token', 'fake-token');
@@ -645,5 +668,81 @@ describe('StudentWorkspace Prepare / Preview & Multi-STL plate flows', () => {
     expect(screen.getByRole('button', { name: /Clear plate/i })).toBeDisabled();
     expect(screen.getAllByRole('button', { name: /Clone this part/i })[0]).toBeDisabled();
     expect(screen.getAllByRole('button', { name: /Remove from plate/i })[0]).toBeDisabled();
+  });
+
+  it('keeps extruderColors and BuildPlate3D callbacks stable on transform updates and mounts ApprovalModal lazily', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getPublicTeachers').mockResolvedValue([{ id: 9, name: 'Prof. Ada' }]);
+
+    const origShowModal = HTMLDialogElement.prototype.showModal;
+    const origClose = HTMLDialogElement.prototype.close;
+    HTMLDialogElement.prototype.showModal = function showModalMock() {
+      this.setAttribute('open', '');
+    };
+    HTMLDialogElement.prototype.close = function closeMock() {
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close'));
+    };
+
+    try {
+      const { container } = renderWorkspace();
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /^Load$/i })).toBeEnabled();
+      });
+
+      // ApprovalModal should not be mounted while closed
+      expect(container.querySelector('dialog')).toBeNull();
+
+      await user.click(screen.getByRole('button', { name: /^Load$/i }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /Slice model/i })).toBeInTheDocument();
+      });
+
+      const beforeTransform = capturedBuildPlateProps[capturedBuildPlateProps.length - 1];
+      const countBefore = capturedBuildPlateProps.length;
+
+      await user.click(screen.getByRole('button', { name: /Nudge part/i }));
+      await waitFor(() => {
+        expect(capturedBuildPlateProps.length).toBeGreaterThan(countBefore);
+      });
+
+      const afterTransform = capturedBuildPlateProps[capturedBuildPlateProps.length - 1];
+      expect(afterTransform.extruderColors).toBe(beforeTransform.extruderColors);
+      expect(afterTransform.onDropFiles).toBe(beforeTransform.onDropFiles);
+      expect(afterTransform.onArrange).toBe(beforeTransform.onArrange);
+      expect(afterTransform.onClonePart).toBe(beforeTransform.onClonePart);
+      expect(afterTransform.onDeletePart).toBe(beforeTransform.onDeletePart);
+      expect(afterTransform.onReorientPart).toBe(beforeTransform.onReorientPart);
+      expect(afterTransform.onReSlice).toBe(beforeTransform.onReSlice);
+
+      // Slice an over-budget job and open ApprovalModal
+      vi.spyOn(api, 'sliceJob').mockResolvedValueOnce({
+        ...SLICED_JOB,
+        estimated_grams: 120,
+        budget_check: {
+          within_grams: false,
+          within_duration: true,
+          can_auto_submit: false,
+          exceeds_grams_by: 20,
+          exceeds_minutes_by: 0,
+        },
+      });
+      await user.click(screen.getByRole('button', { name: /Slice model/i }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /Request approval/i })).toBeEnabled();
+      });
+
+      expect(container.querySelector('dialog')).toBeNull();
+      await user.click(screen.getByRole('button', { name: /Request approval/i }));
+
+      await waitFor(() => {
+        expect(container.querySelector('dialog')).not.toBeNull();
+        expect(screen.getByRole('heading', { name: /Request approval/i })).toBeInTheDocument();
+      });
+    } finally {
+      HTMLDialogElement.prototype.showModal = origShowModal;
+      HTMLDialogElement.prototype.close = origClose;
+    }
   });
 });

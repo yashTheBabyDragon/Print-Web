@@ -193,6 +193,12 @@ export function AddPrinterModal({
 
   const machineProfiles = useMemo(() => profiles.filter((p) => p.kind === 'machine'), [profiles]);
   const processProfiles = useMemo(() => profiles.filter((p) => p.kind === 'process'), [profiles]);
+  const machineProfilesRef = useRef(machineProfiles);
+  machineProfilesRef.current = machineProfiles;
+  const processProfilesRef = useRef(processProfiles);
+  processProfilesRef.current = processProfiles;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -231,8 +237,12 @@ export function AddPrinterModal({
       setBedZ('220');
       setMmuEnabled(false);
       setMmuSlots('4');
-      setMachineProfileId(machineProfiles[0] ? String(machineProfiles[0].id) : '');
-      setProcessProfileId(processProfiles[0] ? String(processProfiles[0].id) : '');
+      setMachineProfileId(
+        machineProfilesRef.current[0] ? String(machineProfilesRef.current[0].id) : ''
+      );
+      setProcessProfileId(
+        processProfilesRef.current[0] ? String(processProfilesRef.current[0].id) : ''
+      );
       setSlotFilamentIds([null]);
     }
     setSelectedModelId('');
@@ -245,7 +255,7 @@ export function AddPrinterModal({
     setModelSearch('');
     setFilamentSearch('');
     setFilamentMatFilter('ALL');
-  }, [open, targetPrinter, machineProfiles, processProfiles]);
+  }, [open, targetPrinter]);
 
   // Load vendors on open
   useEffect(() => {
@@ -258,16 +268,20 @@ export function AddPrinterModal({
         if (!active) return;
         const printerVendors = list.filter((v) => !v.is_library && v.machine_count > 0);
         setVendors(printerVendors);
-        if (!selectedVendor && printerVendors.length > 0) {
+        if (printerVendors.length > 0) {
           const preferred =
             printerVendors.find((v) => v.id === 'Prusa') ??
             printerVendors.find((v) => v.id === 'BBL') ??
             printerVendors[0];
-          setSelectedVendor(preferred.id);
+          setSelectedVendor((prev) => prev || preferred.id);
         }
       })
       .catch((err) => {
-        if (active) onError(err instanceof Error ? err.message : 'Unable to load OrcaSlicer catalog');
+        if (active) {
+          onErrorRef.current(
+            err instanceof Error ? err.message : 'Unable to load OrcaSlicer catalog'
+          );
+        }
       })
       .finally(() => {
         if (active) setLoadingVendors(false);
@@ -275,7 +289,7 @@ export function AddPrinterModal({
     return () => {
       active = false;
     };
-  }, [open, onError, selectedVendor]);
+  }, [open]);
 
   // Load vendor detail when selectedVendor changes
   useEffect(() => {
@@ -310,7 +324,11 @@ export function AddPrinterModal({
         setSelectedFilamentPresets([]);
       })
       .catch((err) => {
-        if (active) onError(err instanceof Error ? err.message : 'Unable to load vendor profiles');
+        if (active) {
+          onErrorRef.current(
+            err instanceof Error ? err.message : 'Unable to load vendor profiles'
+          );
+        }
       })
       .finally(() => {
         if (active) setLoadingDetail(false);
@@ -318,7 +336,7 @@ export function AddPrinterModal({
     return () => {
       active = false;
     };
-  }, [open, selectedVendor, targetPrinter, onError]);
+  }, [open, selectedVendor, targetPrinter]);
 
   const filteredVendors = useMemo(() => {
     const q = vendorSearch.trim().toLowerCase();
@@ -398,15 +416,19 @@ export function AddPrinterModal({
   const compatibleFilaments = useMemo(() => {
     if (!vendorDetail) return [];
     if (!selectedMachinePreset) return vendorDetail.filaments;
-    const matching = vendorDetail.filaments.filter(
-      (f) => f.compatible_printers.length === 0 || f.compatible_printers.includes(selectedMachinePreset)
-    );
-    const base = matching.length > 0 ? matching : vendorDetail.filaments;
-    return [...base].sort((a, b) => {
-      const aDirect = a.compatible_printers.includes(selectedMachinePreset) ? 0 : 1;
-      const bDirect = b.compatible_printers.includes(selectedMachinePreset) ? 0 : 1;
-      return aDirect - bDirect;
-    });
+    const direct: typeof vendorDetail.filaments = [];
+    const rest: typeof vendorDetail.filaments = [];
+    for (const f of vendorDetail.filaments) {
+      if (f.compatible_printers.includes(selectedMachinePreset)) {
+        direct.push(f);
+      } else if (f.compatible_printers.length === 0) {
+        rest.push(f);
+      }
+    }
+    if (direct.length > 0 || rest.length > 0) {
+      return [...direct, ...rest];
+    }
+    return vendorDetail.filaments;
   }, [vendorDetail, selectedMachinePreset]);
 
   const hasHiddenFilaments = Boolean(
