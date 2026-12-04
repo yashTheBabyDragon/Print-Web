@@ -1,0 +1,52 @@
+services:
+  slicer-node:
+    image: ${PRINT_WEB_SLICER_NODE_IMAGE:-ghcr.io/yashthebabydragon/print-web-slicer-node}:${PRINT_WEB_IMAGE_TAG:-latest}
+    build:
+      context: ..
+      dockerfile: slicer-node/Dockerfile
+    restart: unless-stopped
+    init: true
+    shm_size: ${SLICER_NODE_SHM_SIZE:-512m}
+    tmpfs:
+      - /tmp:size=${SLICER_NODE_TMPFS_SIZE:-1g},mode=1777
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      SLICER_NODE_NAME: ${SLICER_NODE_NAME:-slicer-node-1}
+      SLICER_NODE_MODE: ${SLICER_NODE_MODE:-orcaslicer}
+      SLICER_NODE_MAX_CONCURRENCY: ${SLICER_NODE_MAX_CONCURRENCY:-2}
+      SLICER_NODE_DEFAULT_TIMEOUT: ${SLICER_NODE_DEFAULT_TIMEOUT:-180}
+      SLICER_NODE_MAX_UPLOAD_MB: ${SLICER_NODE_MAX_UPLOAD_MB:-200}
+      ORCA_CLI_PATH: ${ORCA_CLI_PATH:-/usr/local/bin/orca-slicer-headless}
+      # Static bearer token mode (leave empty when using self-registration enrollment):
+      SLICER_NODE_API_TOKEN: ${SLICER_NODE_API_TOKEN:-}
+      # Optional self-registration mode:
+      PRINT_WEB_SERVER_URL: ${PRINT_WEB_SERVER_URL:-}
+      SLICER_NODE_ENROLLMENT_TOKEN: ${SLICER_NODE_ENROLLMENT_TOKEN:-}
+      SLICER_NODE_ADVERTISE_URL: ${SLICER_NODE_ADVERTISE_URL:-}
+      SLICER_NODE_PRIORITY: ${SLICER_NODE_PRIORITY:-100}
+      SLICER_NODE_HEARTBEAT_SECONDS: ${SLICER_NODE_HEARTBEAT_SECONDS:-30}
+      SLICER_NODE_TOKEN_FILE: ${SLICER_NODE_TOKEN_FILE:-/var/lib/slicer-node/api_token}
+    volumes:
+      - slicer_node_state:/var/lib/slicer-node
+      # Optionally mount a host OrcaSlicer AppImage/extract override:
+      # - /opt/orcaslicer:/opt/orcaslicer:ro
+    ports:
+      - "${SLICER_NODE_PORT:-8090}:8090"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+
+volumes:
+  slicer_node_state:
