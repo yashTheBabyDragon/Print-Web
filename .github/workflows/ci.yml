@@ -91,6 +91,9 @@ jobs:
       - name: Run tests
         run: pytest -v
 
+      - name: Validate shell scripts
+        run: bash -n install.sh
+
   docker:
     name: Build Docker Image (${{ matrix.service }} / ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}

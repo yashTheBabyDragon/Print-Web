@@ -14,7 +14,22 @@ Standalone HTTP service wrapping headless **OrcaSlicer** so **Print-Web** can of
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick Start (Automated Installer)
+
+Run the interactive installer on Debian, Ubuntu, Raspberry Pi OS, or Fedora/RHEL to auto-detect host RAM/CPU, review recommended container sizing (or configure total RAM, container count, and RAM per container manually), and set up enrollment or static token authentication:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yashTheBabyDragon/Print-Web/main/slicer-node/install.sh | sudo bash
+```
+
+Useful flags:
+- `--yes` (`-y`): Accept recommended sizing non-interactively
+- `--dir <path>`: Custom install directory (default `/opt/print-web-slicer`)
+- `--dry-run`: Generate `.env` and `docker-compose.yml` without requiring root or Docker
+
+---
+
+## Quick Start (Manual Docker Compose)
 
 ### Option A: Static Bearer Token
 

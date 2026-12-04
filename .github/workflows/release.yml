@@ -54,6 +54,7 @@ jobs:
         run: |
           bash -n deploy/install-debian.sh
           bash -n deploy/update-from-release.sh
+          bash -n slicer-node/install.sh
 
   publish:
     name: Publish GitHub Release
