@@ -703,7 +703,7 @@ def test_heavy_stl_preview_decimation_and_mesh_etag_caching(
     assert r_mesh_preview.status_code == 200
     etag_preview = r_mesh_preview.headers.get("etag")
     assert etag_preview
-    assert "max-age=3600" in r_mesh_preview.headers.get("cache-control", "")
+    assert "private, no-cache" in r_mesh_preview.headers.get("cache-control", "")
 
     loaded_preview = trimesh.load(io.BytesIO(r_mesh_preview.content), file_type="stl", force="mesh", process=False)
     assert len(loaded_preview.faces) <= 400_000

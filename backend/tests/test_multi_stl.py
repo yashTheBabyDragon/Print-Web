@@ -245,7 +245,7 @@ def test_multi_stl_upload_append_clone_reorient_delete_and_refcount(client: Test
     assert r_mesh.status_code == 200
     etag = r_mesh.headers.get("etag")
     assert etag
-    assert "max-age=3600" in r_mesh.headers.get("cache-control", "")
+    assert "private, no-cache" in r_mesh.headers.get("cache-control", "")
     r_304 = client.get(part0["mesh_url"], headers={**_auth_header(s_token), "If-None-Match": etag})
     assert r_304.status_code == 304
     r_304_weak = client.get(part0["mesh_url"], headers={**_auth_header(s_token), "If-None-Match": f"W/{etag}"})
