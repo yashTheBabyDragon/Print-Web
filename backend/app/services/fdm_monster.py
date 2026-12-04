@@ -152,7 +152,14 @@ class MockFdmMonsterAdapter:
         }
         return fdm_job_id, JobStatus.QUEUED.value
 
-    async def cancel_job(self, fdm_monster_job_id: str) -> None:
+    async def cancel_job(
+        self,
+        fdm_monster_job_id: str,
+        *,
+        job_status: Optional[str] = None,
+        printer_fdm_id: Optional[str] = None,
+    ) -> None:
+        _ = (job_status, printer_fdm_id)
         if fdm_monster_job_id in _MOCK_JOBS:
             _MOCK_JOBS[fdm_monster_job_id]["status"] = JobStatus.CANCELLED.value
 
@@ -476,38 +483,169 @@ class LiveFdmMonsterAdapter:
         except Exception as exc:
             raise FdmMonsterError(f"Failed to submit job to FDM Monster: {exc}") from exc
 
-    async def cancel_job(self, fdm_monster_job_id: str) -> None:
+    _TERMINAL_REMOTE_STATUSES = frozenset(
+        {"CANCELLED", "CANCELED", "COMPLETED", "SUCCESS", "FINISHED", "DONE", "FAILED", "ERROR"}
+    )
+
+    async def _best_effort_set_cancelled(
+        self,
+        client: httpx.AsyncClient,
+        job_q: str,
+        job_id: str,
+    ) -> None:
+        """Mark job cancelled in FDM Monster DB when permitted; ignore 400/403/404."""
+        try:
+            resp = await client.post(
+                f"{self.base_url}/api/v2/print-jobs/{job_q}/set-cancelled",
+                headers=self._headers(),
+            )
+            if resp.status_code >= 400 and resp.status_code not in (400, 403, 404):
+                logger.debug(
+                    "Best-effort set-cancelled returned HTTP %s for job %s",
+                    resp.status_code,
+                    job_id,
+                )
+        except Exception as exc:
+            logger.debug("Best-effort set-cancelled failed for job %s: %s", job_id, exc)
+
+    async def _is_job_in_remote_queue(
+        self,
+        client: httpx.AsyncClient,
+        printer_q: str,
+        job_id: str,
+    ) -> bool:
+        """Check whether `job_id` is currently listed in FDM Monster's printer queue."""
+        try:
+            q_resp = await client.get(
+                f"{self.base_url}/api/v2/print-queue/{printer_q}",
+                headers=self._headers(),
+            )
+            if q_resp.status_code != 200:
+                return False
+            q_data = q_resp.json()
+            if isinstance(q_data, list):
+                items = q_data
+            elif isinstance(q_data, dict):
+                items = q_data.get("queue") or q_data.get("items") or q_data.get("jobs") or []
+            else:
+                return False
+            target = str(job_id)
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                raw_id = item.get("id") if item.get("id") is not None else item.get("jobId")
+                if raw_id is not None and str(raw_id) == target:
+                    return True
+        except Exception as exc:
+            logger.debug("Queue lookup failed for job %s: %s", job_id, exc)
+        return False
+
+    async def cancel_job(
+        self,
+        fdm_monster_job_id: str,
+        *,
+        job_status: Optional[str] = None,
+        printer_fdm_id: Optional[str] = None,
+    ) -> None:
         trunc_err = detect_truncated_fdm_api_key(self.api_key)
         if trunc_err:
             raise FdmMonsterError(trunc_err)
-        printer_id, job_id = self._split_remote_job_id(fdm_monster_job_id)
+        parsed_printer_id, job_id = self._split_remote_job_id(fdm_monster_job_id)
+        printer_id = parsed_printer_id or (printer_fdm_id or None)
         printer_q = quote(printer_id, safe="") if printer_id else None
         job_q = quote(job_id, safe="")
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                if printer_q:
-                    resp = await client.delete(
-                        f"{self.base_url}/api/v2/print-queue/{printer_q}/{job_q}",
+                is_printing = False
+                in_queue = False
+
+                try:
+                    job_resp = await client.get(
+                        f"{self.base_url}/api/v2/print-jobs/{job_q}",
                         headers=self._headers(),
                     )
-                    if resp.status_code < 400:
-                        return
-                resp = await client.post(
-                    f"{self.base_url}/api/v2/print-jobs/{job_q}/set-cancelled",
-                    headers=self._headers(),
-                )
-                if resp.status_code < 400:
-                    return
-                if printer_q:
+                    if job_resp.status_code == 200:
+                        raw_status = str(job_resp.json().get("status", "")).upper()
+                        if raw_status in self._TERMINAL_REMOTE_STATUSES:
+                            return
+                        if raw_status in ("PRINTING", "PAUSED"):
+                            is_printing = True
+                        elif raw_status in ("QUEUED", "PENDING"):
+                            in_queue = True
+                    elif job_resp.status_code not in (403, 404):
+                        logger.debug(
+                            "Remote job lookup returned HTTP %s for %s during cancel",
+                            job_resp.status_code,
+                            job_id,
+                        )
+                except Exception as exc:
+                    logger.debug("Best-effort job lookup failed for %s: %s", job_id, exc)
+
+                if job_status == JobStatus.PRINTING.value:
+                    is_printing = True
+
+                if not is_printing and not in_queue and printer_q:
+                    in_queue = await self._is_job_in_remote_queue(client, printer_q, job_id)
+
+                if is_printing:
+                    if not printer_q:
+                        raise FdmMonsterError(
+                            "Cannot cancel printing job on FDM Monster: missing printer ID"
+                        )
                     stop_resp = await client.post(
                         f"{self.base_url}/api/v2/printer/{printer_q}/job/cancel",
                         headers=self._headers(),
                     )
                     stop_resp.raise_for_status()
+                    await self._best_effort_set_cancelled(client, job_q, job_id)
                     return
-                resp.raise_for_status()
+
+                if in_queue:
+                    if not printer_q:
+                        raise FdmMonsterError(
+                            "Cannot remove queued job on FDM Monster: missing printer ID"
+                        )
+                    del_resp = await client.delete(
+                        f"{self.base_url}/api/v2/print-queue/{printer_q}/{job_q}",
+                        headers=self._headers(),
+                    )
+                    del_resp.raise_for_status()
+                    await self._best_effort_set_cancelled(client, job_q, job_id)
+                    return
+
+                if printer_id and printer_q:
+                    live_status = await self._fetch_live_printer_status(
+                        client,
+                        printer_id,
+                        fallback=PrinterStatus.IDLE.value,
+                    )
+                    if live_status == PrinterStatus.PRINTING.value:
+                        stop_resp = await client.post(
+                            f"{self.base_url}/api/v2/printer/{printer_q}/job/cancel",
+                            headers=self._headers(),
+                        )
+                        stop_resp.raise_for_status()
+                        await self._best_effort_set_cancelled(client, job_q, job_id)
+                        return
+
+                    del_resp = await client.delete(
+                        f"{self.base_url}/api/v2/print-queue/{printer_q}/{job_q}",
+                        headers=self._headers(),
+                    )
+                    if del_resp.status_code != 404:
+                        del_resp.raise_for_status()
+                    await self._best_effort_set_cancelled(client, job_q, job_id)
+                    return
+
+                set_resp = await client.post(
+                    f"{self.base_url}/api/v2/print-jobs/{job_q}/set-cancelled",
+                    headers=self._headers(),
+                )
+                set_resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise FdmMonsterError(_format_fdm_http_error("cancel job on FDM Monster", exc, self.api_key)) from exc
+        except FdmMonsterError:
+            raise
         except Exception as exc:
             raise FdmMonsterError(f"Failed to cancel job on FDM Monster: {exc}") from exc
 

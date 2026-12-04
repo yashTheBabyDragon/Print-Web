@@ -1544,10 +1544,15 @@ async def cancel_job(
             detail={"code": "INVALID_JOB_STATE", "message": f"Cannot cancel job in status {job.status}"},
         )
 
+    was_printing = job.status == JobStatus.PRINTING.value
     if job.status in (JobStatus.QUEUED.value, JobStatus.PRINTING.value) and job.fdm_monster_job_id:
         adapter = get_fdm_adapter(sys_settings)
         try:
-            await adapter.cancel_job(job.fdm_monster_job_id)
+            await adapter.cancel_job(
+                job.fdm_monster_job_id,
+                job_status=job.status,
+                printer_fdm_id=(job.printer.fdm_monster_id if job.printer else None),
+            )
         except FdmMonsterError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -1556,6 +1561,16 @@ async def cancel_job(
 
     job.status = JobStatus.CANCELLED.value
     job.completed_at = utcnow()
+    if was_printing and job.printer is not None:
+        other_printing = db.scalar(
+            select(PrintJob.id).where(
+                PrintJob.printer_id == job.printer_id,
+                PrintJob.id != job.id,
+                PrintJob.status == JobStatus.PRINTING.value,
+            )
+        )
+        if other_printing is None:
+            job.printer.status = PrinterStatus.IDLE.value
     db.commit()
     db.refresh(job)
     return serialize_job(db, _load_job_for_read(db, job.id, current_user), sys_settings)
