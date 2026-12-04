@@ -654,6 +654,8 @@ export interface PendingAccountRequest {
   created_at: string;
 }
 
+export type RemoteSlicingMode = 'local' | 'remote_preferred' | 'remote_only';
+
 export interface SystemSettings {
   default_max_active_grams: number;
   enforce_duration_limit: boolean;
@@ -666,8 +668,88 @@ export interface SystemSettings {
   slicer_mode: 'mock' | 'orcaslicer';
   orca_cli_path: string;
   max_concurrent_slices?: number;
+  remote_slicing_mode?: RemoteSlicingMode;
   filament_api_enabled: boolean;
   filament_api_url: string;
+}
+
+export type SlicerNodeStatus = 'online' | 'degraded' | 'offline' | 'unknown';
+
+export interface SlicerNode {
+  id: number;
+  name: string;
+  base_url: string;
+  api_token_masked: string;
+  has_api_token: boolean;
+  is_enabled: boolean;
+  max_concurrency: number;
+  priority: number;
+  status: SlicerNodeStatus;
+  orca_version?: string | null;
+  node_version?: string | null;
+  active_slices: number;
+  last_seen_at?: string | null;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SlicerNodeCreatePayload {
+  name: string;
+  base_url: string;
+  api_token?: string;
+  max_concurrency?: number;
+  priority?: number;
+  is_enabled?: boolean;
+}
+
+export interface SlicerNodePatchPayload {
+  name?: string;
+  base_url?: string;
+  api_token?: string;
+  max_concurrency?: number;
+  priority?: number;
+  is_enabled?: boolean;
+}
+
+export interface SlicerNodeCreatedResponse {
+  node: SlicerNode;
+  api_token: string;
+}
+
+export interface SlicerNodeTestResult {
+  ok: boolean;
+  status: string;
+  orca_ready: boolean;
+  orca_version?: string | null;
+  node_version?: string | null;
+  active_slices: number;
+  max_concurrency: number;
+  latency_ms?: number | null;
+  detail: string;
+}
+
+export interface SlicerEnrollmentToken {
+  id: number;
+  label: string;
+  token_prefix: string;
+  max_uses?: number | null;
+  uses_count: number;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface SlicerEnrollmentTokenCreatePayload {
+  label: string;
+  max_uses?: number | null;
+  expires_in_hours?: number | null;
+}
+
+export interface SlicerEnrollmentTokenCreatedResponse {
+  token: SlicerEnrollmentToken;
+  raw_token: string;
 }
 
 export interface SetupStatusResponse {
