@@ -9,6 +9,7 @@ Standalone HTTP service wrapping headless **OrcaSlicer** so **Print-Web** can of
 - **Isolated Slicing API** (`POST /api/v1/slice`): accepts a `.3mf` or `.stl` model plus optional machine, process, and ordered filament JSON profiles and streams back raw G-code bytes.
 - **Fail-Closed Bearer Authentication**: refuses to start unless `SLICER_NODE_API_TOKEN` is set, self-registration enrollment is configured, or `SLICER_NODE_ALLOW_UNAUTHENTICATED=true` is explicitly provided. Uses constant-time `hmac.compare_digest` verification.
 - **Auto-Registration & Heartbeat**: optionally registers with a Print-Web coordinator using a one-time or shared enrollment token, auto-generates and persists a `pwsn_...` node token, and sends periodic health/load heartbeats.
+- **mDNS (`.local`) Support**: ships with `libnss-mdns` wired to `/run/avahi-daemon` so `.local` hostnames (such as `http://print-web.local` and `http://pi-slice.local:8090`) resolve live inside containers without static IPs.
 - **Concurrency & Upload Guards**: enforces `SLICER_NODE_MAX_CONCURRENCY` (`503 NODE_BUSY`), bounded streaming upload size (`413 FILE_TOO_LARGE`), and per-job subprocess timeouts (`504 SLICE_TIMEOUT`).
 - **Mock Mode**: set `SLICER_NODE_MODE=mock` for integration testing and CI without an OrcaSlicer binary.
 

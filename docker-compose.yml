@@ -59,6 +59,7 @@ services:
       - printweb_data:/data
       - printweb_profiles:/profiles
       - ${PRINT_WEB_UPDATER_DIR:-./data/updater}:/updater
+      - /run/avahi-daemon:/run/avahi-daemon
       # OrcaSlicer is baked into /opt/orcaslicer-builtin; optionally mount a host override here:
       # - /opt/orcaslicer:/opt/orcaslicer:ro
     ports:

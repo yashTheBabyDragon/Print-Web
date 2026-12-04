@@ -63,7 +63,10 @@ apt-get install -y --no-install-recommends \
   ca-certificates \
   gnupg \
   jq \
-  openssl
+  openssl \
+  avahi-daemon
+
+systemctl enable --now avahi-daemon || true
 
 install_docker_if_needed() {
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then

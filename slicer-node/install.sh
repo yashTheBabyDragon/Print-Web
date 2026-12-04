@@ -848,9 +848,9 @@ EOF
     if [[ -n "${SLICER_ADVERTISE_HOST}" ]]; then
       CHOSEN_ADVERTISE_HOST="${SLICER_ADVERTISE_HOST}"
     elif [[ "${INTERACTIVE}" != "true" ]]; then
-      CHOSEN_ADVERTISE_HOST="${HOST_IP}"
+      CHOSEN_ADVERTISE_HOST="${HOST_SHORTNAME}.local"
     else
-      ask_string "Host/IP of THIS machine reachable by Print-Web server" "${HOST_IP}" "false" CHOSEN_ADVERTISE_HOST
+      ask_string "Host/IP of THIS machine reachable by Print-Web server (IP: ${HOST_IP})" "${HOST_SHORTNAME}.local" "false" CHOSEN_ADVERTISE_HOST
     fi
     CHOSEN_ADVERTISE_HOST="${CHOSEN_ADVERTISE_HOST#http://}"
     CHOSEN_ADVERTISE_HOST="${CHOSEN_ADVERTISE_HOST#https://}"
@@ -961,6 +961,7 @@ install_prerequisites_and_docker() {
     local missing=()
     command -v curl >/dev/null 2>&1 || missing+=(curl)
     command -v openssl >/dev/null 2>&1 || missing+=(openssl)
+    command -v avahi-daemon >/dev/null 2>&1 || missing+=(avahi-daemon)
     [[ -f /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
     if (( ${#missing[@]} > 0 )); then
       log "Installing host prerequisites (${missing[*]})..."
@@ -971,6 +972,7 @@ install_prerequisites_and_docker() {
     local missing=()
     command -v curl >/dev/null 2>&1 || missing+=(curl)
     command -v openssl >/dev/null 2>&1 || missing+=(openssl)
+    command -v avahi-daemon >/dev/null 2>&1 || missing+=(avahi)
     if (( ${#missing[@]} > 0 )); then
       dnf install -y "${missing[@]}" ca-certificates
     fi
@@ -1017,6 +1019,7 @@ EOF
   fi
 
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl enable --now avahi-daemon || true
     systemctl enable --now docker || true
   fi
 
@@ -1144,6 +1147,7 @@ EOF
     cat <<EOF
     volumes:
       - ${vol}:/var/lib/slicer-node
+      - /run/avahi-daemon:/run/avahi-daemon
     ports:
       - "${port}:8090"
     logging:

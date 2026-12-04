@@ -46,6 +46,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libdbus-1-3 \
     libfontconfig1 \
     libfreetype6 \
+    libnss-mdns \
+    && sed -i 's/^hosts:.*/hosts:          files mdns4_minimal dns/' /etc/nsswitch.conf \
     && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------

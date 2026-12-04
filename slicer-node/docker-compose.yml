@@ -32,6 +32,7 @@ services:
       SLICER_NODE_TOKEN_FILE: ${SLICER_NODE_TOKEN_FILE:-/var/lib/slicer-node/api_token}
     volumes:
       - slicer_node_state:/var/lib/slicer-node
+      - /run/avahi-daemon:/run/avahi-daemon
       # Optionally mount a host OrcaSlicer AppImage/extract override:
       # - /opt/orcaslicer:/opt/orcaslicer:ro
     ports:
