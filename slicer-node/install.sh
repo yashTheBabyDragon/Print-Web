@@ -150,13 +150,10 @@ setup_input_stream() {
     exec 3<&0
     INPUT_FD=3
     INTERACTIVE="true"
-  elif [[ -r /dev/tty ]]; then
-    if exec 3</dev/tty 2>/dev/null; then
-      INPUT_FD=3
-      INTERACTIVE="true"
-    else
-      INTERACTIVE="false"
-    fi
+  elif ( : </dev/tty ) 2>/dev/null; then
+    exec 3</dev/tty
+    INPUT_FD=3
+    INTERACTIVE="true"
   else
     INTERACTIVE="false"
   fi
@@ -175,9 +172,9 @@ read_prompt_line() {
   local prompt_text="$1"
   local __var_name="$2"
   local raw=""
-  printf '%s' "${prompt_text}" >&2
+  printf '%s' "${prompt_text}"
   if ! IFS= read -r -u "${INPUT_FD}" raw; then
-    echo "" >&2
+    echo ""
     err "Unexpected end of input while waiting for user response."
   fi
   raw="$(trim_ws "${raw//$'\r'/}")"
@@ -322,7 +319,7 @@ ask_ram_mb() {
       warn "Entered $(format_ram_human "${parsed}"), which exceeds the maximum allowed $(format_ram_human "${max_mb}")."
       continue
     fi
-    printf '  -> Parsed as %s\n' "$(format_ram_human "${parsed}")" >&2
+    printf '  -> Parsed as %s\n' "$(format_ram_human "${parsed}")"
     printf -v "${out_var}" '%s' "${parsed}"
     return 0
   done
@@ -584,7 +581,14 @@ else
 fi
 
 REC_TOTAL_RAM_MB=$(( REC_COUNT * REC_PER_CONTAINER_MB ))
-REC_CONCURRENCY="$(clamp_int $(( HOST_CPU_CORES / REC_COUNT )) 1 4)"
+REC_CONC_CPU=$(( HOST_CPU_CORES / REC_COUNT ))
+REC_CONC_RAM=$(( REC_PER_CONTAINER_MB / 1024 ))
+(( REC_CONC_RAM < 1 )) && REC_CONC_RAM=1
+REC_CONC_CAP=4
+if (( HOST_TOTAL_RAM_MB <= 4096 )); then
+  REC_CONC_CAP=2
+fi
+REC_CONCURRENCY="$(clamp_int $(( REC_CONC_CPU < REC_CONC_RAM ? REC_CONC_CPU : REC_CONC_RAM )) 1 "${REC_CONC_CAP}")"
 REC_BASE_PORT=8090
 REC_PREFIX="${HOST_SHORTNAME}-slicer"
 
@@ -1185,7 +1189,7 @@ if ! (cd "${SLICER_INSTALL_DIR}" && docker compose pull); then
     sed -i -E "s|^PRINT_WEB_IMAGE_TAG=.*|PRINT_WEB_IMAGE_TAG=${FALLBACK_TAG}|" "${ENV_FILE}"
     (cd "${SLICER_INSTALL_DIR}" && docker compose pull)
   else
-    err "Failed to pull Docker image ${SLICER_IMAGE}:${SLICER_IMAGE_TAG}."
+    err "Failed to pull Docker image ${SLICER_IMAGE}:${SLICER_IMAGE_TAG}. Verify the image tag exists on GHCR (ghcr.io/yashthebabydragon/print-web-slicer-node) or set GITHUB_TOKEN if the package is private."
   fi
 fi
 
