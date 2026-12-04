@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
@@ -213,22 +214,70 @@ def _cluster_mesh_grid(
     return out_verts, out_faces
 
 
-def generate_preview_stl(
-    oriented_stl_path: Path,
-    preview_stl_path: Path,
-    max_faces: int = 120000,
-    target_faces: int = 60000,
-    mesh: Optional[trimesh.Trimesh] = None,
-) -> bool:
-    """Generate a lightweight preview STL via vectorized grid clustering when faces exceed max_faces."""
-    if mesh is None:
-        mesh = _load_mesh(oriented_stl_path, process=False)
-    face_count = len(mesh.faces)
-    if face_count <= max_faces:
-        return False
+DEFAULT_PREVIEW_MAX_FACES = 400000
+DEFAULT_PREVIEW_TARGET_FACES = 200000
 
+
+def _decimate_mesh_qem(
+    mesh: trimesh.Trimesh,
+    max_faces: int,
+    target_faces: int,
+) -> Optional[trimesh.Trimesh]:
+    """Decimate mesh via topology-preserving Quadric Error Metric (fast_simplification)."""
+    import fast_simplification
+
+    work_mesh = mesh.copy()
+    work_mesh.merge_vertices(merge_tex=True, merge_norm=True)
+
+    verts = np.asarray(work_mesh.vertices, dtype=np.float64)
+    faces = np.asarray(work_mesh.faces, dtype=np.int32)
+    if len(verts) == 0 or len(faces) == 0:
+        return None
+
+    valid = (faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 2] != faces[:, 0])
+    if not np.all(valid):
+        faces = faces[valid]
+    n_faces = len(faces)
+    if n_faces == 0:
+        return None
+
+    if n_faces <= max_faces and n_faces <= target_faces:
+        decimated = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+        decimated.fix_normals()
+        return decimated
+
+    effective_target = max(1, min(int(target_faces), int(max_faces), n_faces - 1))
+    out_verts, out_faces = fast_simplification.simplify(
+        verts,
+        faces,
+        target_count=effective_target,
+    )
+    if len(out_faces) > max_faces:
+        out_verts, out_faces = fast_simplification.simplify(
+            verts,
+            faces,
+            target_count=effective_target,
+            agg=10.0,
+        )
+
+    if out_verts is None or out_faces is None or len(out_verts) == 0 or len(out_faces) == 0:
+        return None
+
+    decimated = trimesh.Trimesh(vertices=out_verts, faces=out_faces, process=False)
+    decimated.fix_normals()
+    return decimated
+
+
+def _decimate_mesh_grid_fallback(
+    mesh: trimesh.Trimesh,
+    max_faces: int,
+    target_faces: int,
+) -> Optional[trimesh.Trimesh]:
+    """Fallback preview decimation using uniform voxel vertex clustering."""
     verts = np.asarray(mesh.vertices, dtype=np.float64)
     faces = np.asarray(mesh.faces, dtype=np.int64)
+    if len(verts) == 0 or len(faces) == 0:
+        return None
     b_min = verts.min(axis=0)
     b_max = verts.max(axis=0)
 
@@ -239,7 +288,7 @@ def generate_preview_stl(
     for _ in range(4):
         out_verts, out_faces = _cluster_mesh_grid(verts, faces, b_min, b_max, grid_res)
         n_out = len(out_faces)
-        if n_out > 0 and n_out <= max_faces:
+        if 0 < n_out <= max_faces:
             if best_faces is None or abs(n_out - target_faces) < abs(len(best_faces) - target_faces):
                 best_verts, best_faces = out_verts, out_faces
         if n_out == 0:
@@ -262,11 +311,55 @@ def generate_preview_stl(
         break
 
     if best_faces is None or best_verts is None or len(best_faces) == 0:
+        return None
+
+    return trimesh.Trimesh(vertices=best_verts, faces=best_faces, process=False)
+
+
+def generate_preview_stl(
+    oriented_stl_path: Path,
+    preview_stl_path: Path,
+    max_faces: int = DEFAULT_PREVIEW_MAX_FACES,
+    target_faces: int = DEFAULT_PREVIEW_TARGET_FACES,
+    mesh: Optional[trimesh.Trimesh] = None,
+) -> bool:
+    """Generate a lightweight preview STL via QEM decimation (with grid fallback) when faces exceed max_faces."""
+    if mesh is None:
+        mesh = _load_mesh(oriented_stl_path, process=False)
+    orig_faces = len(mesh.faces)
+    if orig_faces <= max_faces:
         return False
 
-    decimated = trimesh.Trimesh(vertices=best_verts, faces=best_faces, process=False)
+    t0 = time.perf_counter()
+    decimated: Optional[trimesh.Trimesh] = None
+    method = "qem"
+
+    try:
+        decimated = _decimate_mesh_qem(mesh, max_faces=max_faces, target_faces=target_faces)
+    except Exception as exc:
+        logger.warning(
+            "QEM preview decimation failed (%s); falling back to grid clustering",
+            exc,
+        )
+        decimated = None
+
+    if decimated is None or len(decimated.faces) == 0:
+        method = "grid_fallback"
+        decimated = _decimate_mesh_grid_fallback(mesh, max_faces=max_faces, target_faces=target_faces)
+
+    if decimated is None or len(decimated.faces) == 0:
+        return False
+
     preview_stl_path.parent.mkdir(parents=True, exist_ok=True)
     decimated.export(str(preview_stl_path), file_type="stl")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    logger.info(
+        "generate_preview_stl: orig_faces=%d preview_faces=%d method=%s elapsed_ms=%.1f",
+        orig_faces,
+        len(decimated.faces),
+        method,
+        elapsed_ms,
+    )
     return True
 
 
@@ -2501,8 +2594,8 @@ def run_auto_orient_with_preview(
     preview_stl_path: Path,
     sys_settings: Optional[SystemSettings] = None,
     *,
-    max_faces: int = 120000,
-    target_faces: int = 60000,
+    max_faces: int = DEFAULT_PREVIEW_MAX_FACES,
+    target_faces: int = DEFAULT_PREVIEW_TARGET_FACES,
 ) -> tuple[BoundsResult, bool]:
     """Auto-orient STL and generate preview STL using the in-memory oriented mesh."""
     mesh, bounds = MockTrimeshSlicer()._auto_orient_mesh(original_stl_path, oriented_stl_path)

@@ -84,9 +84,9 @@ def _make_cube_stl_bytes(extents=(20.0, 20.0, 15.0)) -> bytes:
 
 
 def _make_heavy_stl_bytes(radius: float = 20.0) -> tuple[bytes, int, np.ndarray]:
-    """Build a >125,000-triangle STL mesh in memory and return (bytes, face_count, extents)."""
-    mesh = trimesh.creation.uv_sphere(radius=radius, count=[260, 260])
-    assert len(mesh.faces) > 125_000
+    """Build a >405,000-triangle STL mesh in memory and return (bytes, face_count, extents)."""
+    mesh = trimesh.creation.uv_sphere(radius=radius, count=[325, 325])
+    assert len(mesh.faces) > 405_000
     buf = io.BytesIO()
     mesh.export(buf, file_type="stl")
     return buf.getvalue(), len(mesh.faces), np.asarray(mesh.extents, dtype=float)
@@ -662,7 +662,7 @@ def test_heavy_stl_preview_decimation_and_mesh_etag_caching(
     tmp_path: Path,
 ):
     heavy_bytes, orig_faces, orig_extents = _make_heavy_stl_bytes(radius=20.0)
-    assert orig_faces > 125_000
+    assert orig_faces > 405_000
 
     # Direct generate_preview_stl check on heavy STL
     oriented_path = tmp_path / "oriented.stl"
@@ -673,11 +673,11 @@ def test_heavy_stl_preview_decimation_and_mesh_etag_caching(
     assert created is True
     assert preview_path.is_file()
     preview_mesh = trimesh.load(str(preview_path), file_type="stl", force="mesh", process=False)
-    assert 0 < len(preview_mesh.faces) <= 120_000
+    assert 0 < len(preview_mesh.faces) <= 400_000
     assert len(preview_mesh.faces) < orig_faces
     np.testing.assert_allclose(preview_mesh.extents, orig_extents, atol=0.05)
 
-    # Small mesh (<= 120,000 faces) skips preview generation
+    # Small mesh (<= 400,000 faces) skips preview generation
     small_path = tmp_path / "small.stl"
     small_preview = tmp_path / "small_preview.stl"
     small_path.write_bytes(_make_cube_stl_bytes())
@@ -706,7 +706,7 @@ def test_heavy_stl_preview_decimation_and_mesh_etag_caching(
     assert "max-age=3600" in r_mesh_preview.headers.get("cache-control", "")
 
     loaded_preview = trimesh.load(io.BytesIO(r_mesh_preview.content), file_type="stl", force="mesh", process=False)
-    assert len(loaded_preview.faces) <= 120_000
+    assert len(loaded_preview.faces) <= 400_000
     assert len(loaded_preview.faces) < orig_faces
     np.testing.assert_allclose(loaded_preview.extents, orig_extents, atol=0.1)
 

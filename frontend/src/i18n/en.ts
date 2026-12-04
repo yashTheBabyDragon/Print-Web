@@ -180,6 +180,8 @@ export const en: Translations = {
       deletePart: 'Delete',
       center: 'Center',
       resetView: 'View',
+      fullMesh: 'Full mesh',
+      fullMeshHint: 'Load full-resolution 1:1 mesh in the 3D viewport',
       posX: 'X',
       posY: 'Y',
       posZ: 'Z',

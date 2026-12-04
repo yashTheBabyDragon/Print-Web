@@ -336,6 +336,16 @@ function computeExactWorldBox(
   return box;
 }
 
+export function buildPartMeshUrl(meshUrl: string, fullMesh: boolean): string {
+  if (!fullMesh) return meshUrl;
+  const [base, hash = ''] = meshUrl.split('#');
+  const [path, query = ''] = base.split('?');
+  const params = new URLSearchParams(query);
+  params.set('full', 'true');
+  const qs = params.toString();
+  return `${path}${qs ? `?${qs}` : ''}${hash ? `#${hash}` : ''}`;
+}
+
 export function BuildPlate3D({
   jobId,
   parts,
@@ -452,6 +462,7 @@ export function BuildPlate3D({
 
   const [loadingMesh, setLoadingMesh] = useState(false);
   const [meshError, setMeshError] = useState<string | null>(null);
+  const [fullMesh, setFullMesh] = useState(false);
   const [selectedBounds, setSelectedBounds] = useState<BoundingDimensions>(ZERO_BOUNDING_DIMENSIONS);
   const [plateBounds, setPlateBounds] = useState<BoundingDimensions>(ZERO_BOUNDING_DIMENSIONS);
   const [outOfBoundsPartIds, setOutOfBoundsPartIds] = useState<number[]>([]);
@@ -1534,11 +1545,12 @@ export function BuildPlate3D({
   }, [bedX, bedY, bedZ, theme, syncAllPartTransforms]);
 
   const partsLoadKey = useMemo(
-    () => parts.map((p) => `${p.id}:${p.meshUrl}:${p.meshVersion}`).join('|'),
-    [parts]
+    () =>
+      `${fullMesh ? 'full' : 'preview'}|${parts.map((p) => `${p.id}:${p.meshUrl}:${p.meshVersion}`).join('|')}`,
+    [parts, fullMesh]
   );
 
-  // Load STL meshes for all parts (sharing cached geometries by meshUrl:meshVersion)
+  // Load STL meshes for all parts (sharing cached geometries by requestUrl:meshVersion)
   useEffect(() => {
     const partsGroup = partsGroupRef.current;
     if (!partsGroup) return;
@@ -1547,7 +1559,8 @@ export function BuildPlate3D({
     const activePartKeys = new Map<number, string>();
     const activeCacheKeys = new Set<string>();
     for (const part of currentParts) {
-      const ck = `${part.meshUrl}:${part.meshVersion}`;
+      const requestUrl = buildPartMeshUrl(part.meshUrl, fullMesh);
+      const ck = `${requestUrl}:${part.meshVersion}`;
       activePartKeys.set(part.id, ck);
       activeCacheKeys.add(ck);
     }
@@ -1664,8 +1677,9 @@ export function BuildPlate3D({
       try {
         const entries = await Promise.all(
           missingParts.map(async (part) => {
-            const cacheKey = `${part.meshUrl}:${part.meshVersion}`;
-            const entry = await fetchGeometry(part.meshUrl, cacheKey);
+            const requestUrl = buildPartMeshUrl(part.meshUrl, fullMesh);
+            const cacheKey = `${requestUrl}:${part.meshVersion}`;
+            const entry = await fetchGeometry(requestUrl, cacheKey);
             return { part, cacheKey, entry };
           })
         );
@@ -2418,6 +2432,22 @@ export function BuildPlate3D({
                 .replace('{total}', String(parsedGcode.layerCount))}{' '}
               · {t.workspace.preview.zHeight.replace('{z}', activeLayerMeta.z.toFixed(2))}
             </div>
+          )}
+          {workspaceMode === 'prepare' && jobId && parts.length > 0 && (
+            <button
+              type="button"
+              aria-pressed={fullMesh}
+              onClick={() => setFullMesh((prev) => !prev)}
+              title={t.workspace.toolbar.fullMeshHint}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                fullMesh
+                  ? 'border-[#00A7D9]/45 bg-[#00A7D9]/15 text-[#007CA3] dark:border-[#00A7D9]/50 dark:bg-[#00A7D9]/20 dark:text-[#38BDF8]'
+                  : 'border-black/[0.08] bg-[#F6F7F9] text-[#111318] hover:bg-[#EFEFF3] dark:border-white/[0.09] dark:bg-[#0D0E11] dark:text-[#F4F5F7] dark:hover:bg-[#1D2027]'
+              }`}
+            >
+              <Maximize2 className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden sm:inline">{t.workspace.toolbar.fullMesh}</span>
+            </button>
           )}
           <button
             type="button"

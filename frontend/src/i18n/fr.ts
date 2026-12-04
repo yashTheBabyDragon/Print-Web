@@ -178,6 +178,8 @@ export const fr = {
       deletePart: 'Supprimer',
       center: 'Centrer',
       resetView: 'Vue',
+      fullMesh: 'Maillage complet',
+      fullMeshHint: 'Charger le maillage 1:1 pleine résolution dans la vue 3D',
       posX: 'X',
       posY: 'Y',
       posZ: 'Z',
