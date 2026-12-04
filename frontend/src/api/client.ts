@@ -126,13 +126,21 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-async function requestBuffer(path: string): Promise<ArrayBuffer> {
+function withCacheBust(url: string, cacheBust?: string | number): string {
+  if (cacheBust === undefined || cacheBust === null || cacheBust === '') {
+    return url;
+  }
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}v=${encodeURIComponent(String(cacheBust))}`;
+}
+
+async function requestBuffer(path: string, options: RequestInit = {}): Promise<ArrayBuffer> {
   const token = getStoredToken();
-  const headers = new Headers();
-  if (token) {
+  const headers = new Headers(options.headers || {});
+  if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const res = await fetch(path, { headers });
+  const res = await fetch(path, { cache: 'no-store', ...options, headers });
   if (!res.ok) {
     throw await parseErrorResponse(res);
   }
@@ -145,7 +153,7 @@ async function requestText(path: string, options: RequestInit = {}): Promise<str
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, { cache: 'no-store', ...options, headers });
   if (!res.ok) {
     throw await parseErrorResponse(res);
   }
@@ -278,7 +286,8 @@ export const api = {
       body: form,
     });
   },
-  fetchPartMeshBuffer: (meshUrl: string): Promise<ArrayBuffer> => requestBuffer(meshUrl),
+  fetchPartMeshBuffer: (meshUrl: string, cacheBust?: string | number): Promise<ArrayBuffer> =>
+    requestBuffer(withCacheBust(meshUrl, cacheBust)),
   cloneJobPart: (
     jobId: number,
     partId: number,
@@ -316,13 +325,16 @@ export const api = {
     }),
   reorientJob: (jobId: number) =>
     request<JobDetail>(`/api/jobs/${jobId}/reorient`, { method: 'POST' }),
-  fetchJobMeshBuffer: (jobId: number) => requestBuffer(`/api/jobs/${jobId}/mesh`),
-  fetchJobStlBuffer: (jobId: number) => requestBuffer(`/api/jobs/${jobId}/stl`),
+  fetchJobMeshBuffer: (jobId: number, cacheBust?: string | number) =>
+    requestBuffer(withCacheBust(`/api/jobs/${jobId}/mesh`, cacheBust)),
+  fetchJobStlBuffer: (jobId: number, cacheBust?: string | number) =>
+    requestBuffer(withCacheBust(`/api/jobs/${jobId}/stl`, cacheBust)),
   fetchJobStl: async (jobId: number, filename?: string): Promise<File> => {
     const buf = await requestBuffer(`/api/jobs/${jobId}/stl`);
     return new File([buf], filename || `draft-${jobId}.stl`, { type: 'application/octet-stream' });
   },
-  fetchJobGcodeText: (jobId: number) => requestText(`/api/jobs/${jobId}/gcode`),
+  fetchJobGcodeText: (jobId: number, cacheBust?: string | number) =>
+    requestText(withCacheBust(`/api/jobs/${jobId}/gcode`, cacheBust)),
   deleteJobDraft: (jobId: number) =>
     request<{ deleted?: boolean; job_id?: number } | void>(`/api/jobs/${jobId}`, {
       method: 'DELETE',

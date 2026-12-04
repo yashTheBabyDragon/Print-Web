@@ -474,7 +474,7 @@ def _serve_file_with_etag(
     *,
     media_type: str,
     filename: str,
-    cache_control: str = "private, max-age=3600",
+    cache_control: str = "private, no-cache",
 ) -> Response:
     stat = file_path.stat()
     etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'

@@ -274,7 +274,7 @@ def test_gcode_stl_and_samples_cache_headers_and_304(client: TestClient):
     # /api/jobs/{id}/stl
     r_stl = client.get(f"/api/jobs/{job_id}/stl", headers=_auth_header(token))
     assert r_stl.status_code == 200
-    assert r_stl.headers["cache-control"] == "private, max-age=3600"
+    assert r_stl.headers["cache-control"] == "private, no-cache"
     stl_etag = r_stl.headers["etag"]
     assert stl_etag
     r_stl_304 = client.get(
@@ -286,7 +286,7 @@ def test_gcode_stl_and_samples_cache_headers_and_304(client: TestClient):
     # /api/jobs/{id}/gcode
     r_gcode = client.get(f"/api/jobs/{job_id}/gcode", headers=_auth_header(token))
     assert r_gcode.status_code == 200
-    assert r_gcode.headers["cache-control"] == "private, max-age=3600"
+    assert r_gcode.headers["cache-control"] == "private, no-cache"
     gcode_etag = r_gcode.headers["etag"]
     assert gcode_etag
     r_gcode_304 = client.get(

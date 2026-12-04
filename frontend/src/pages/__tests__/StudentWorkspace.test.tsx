@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -46,6 +46,7 @@ vi.mock('../../components/BuildPlate3D', () => ({
     onWorkspaceModeChange?: (mode: WorkspaceMode) => void;
     canPreview?: boolean;
     sliceVersion?: number;
+    sliceStale?: boolean;
     onPreviewStateChange?: (state: PreviewStatusState) => void;
   }) => {
     capturedBuildPlateProps.push({
@@ -69,6 +70,9 @@ vi.mock('../../components/BuildPlate3D', () => ({
         data-testid="mock-build-plate"
         data-mode={props.workspaceMode}
         data-part-count={props.parts.length}
+        data-slice-stale={String(Boolean(props.sliceStale))}
+        data-slice-version={String(props.sliceVersion ?? 0)}
+        data-part-versions={props.parts.map((p) => `${p.id}:${p.meshVersion}`).join(',')}
         data-extruder-colors={JSON.stringify(props.extruderColors ?? {})}
       >
         <button
@@ -744,5 +748,94 @@ describe('StudentWorkspace Prepare / Preview & Multi-STL plate flows', () => {
       HTMLDialogElement.prototype.showModal = origShowModal;
       HTMLDialogElement.prototype.close = origClose;
     }
+  });
+
+  it('keeps sliceStale true across SLICING_QUEUED -> SLICE_FAILED on a previously sliced job, clears it only on SLICED, and bumps meshVersion on reorient', async () => {
+    const user = userEvent.setup();
+    renderWorkspace();
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Load$/i })).toBeEnabled();
+    });
+
+    await user.click(screen.getByRole('button', { name: /^Load$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Slice model/i })).toBeEnabled();
+    });
+
+    const plate = screen.getByTestId('mock-build-plate');
+    expect(plate).toHaveAttribute('data-part-versions', '101:1');
+
+    // Initial slice succeeds
+    await user.click(screen.getByRole('button', { name: /Slice model/i }));
+    await waitFor(() => {
+      expect(plate).toHaveAttribute('data-slice-stale', 'false');
+      expect(plate).toHaveAttribute('data-slice-version', '1');
+    });
+
+    // Nudge part -> marks slice stale
+    await user.click(screen.getByRole('button', { name: /Nudge part/i }));
+    expect(plate).toHaveAttribute('data-slice-stale', 'true');
+
+    // Re-slice returns SLICING_QUEUED, then polling transitions to SLICE_FAILED while keeping old gcode_filename
+    vi.spyOn(api, 'sliceJob').mockResolvedValueOnce({
+      ...SLICED_JOB,
+      status: 'SLICING_QUEUED',
+      slice_queue_position: 1,
+    });
+    vi.spyOn(api, 'getJob').mockResolvedValueOnce({
+      ...SLICED_JOB,
+      status: 'SLICE_FAILED',
+      slice_error: 'Mock slicer failure',
+    });
+
+    await user.click(screen.getByRole('button', { name: /Slice model/i }));
+
+    // While SLICING_QUEUED, sliceStale must NOT be cleared prematurely
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Queued \(#1\)/i })).toBeDisabled();
+    });
+    expect(plate).toHaveAttribute('data-slice-stale', 'true');
+
+    // After polling returns SLICE_FAILED, sliceStale remains true so Outdated notice stays visible
+    await waitFor(
+      () => {
+        expect(screen.getByText('Mock slicer failure')).toBeInTheDocument();
+      },
+      { timeout: 2500 }
+    );
+    expect(plate).toHaveAttribute('data-slice-stale', 'true');
+    expect(screen.getByText(/Placement changed: slice again to refresh the estimate/i)).toBeInTheDocument();
+
+    // Retry slice -> SLICING_QUEUED -> SLICED clears sliceStale and bumps sliceVersion
+    vi.spyOn(api, 'sliceJob').mockResolvedValueOnce({
+      ...SLICED_JOB,
+      status: 'SLICING_QUEUED',
+      slice_queue_position: 1,
+    });
+    vi.spyOn(api, 'getJob').mockResolvedValueOnce({
+      ...SLICED_JOB,
+      status: 'SLICED',
+    });
+
+    await user.click(screen.getByRole('button', { name: /Retry slice/i }));
+    await waitFor(
+      () => {
+        expect(plate).toHaveAttribute('data-slice-stale', 'false');
+        expect(plate).toHaveAttribute('data-slice-version', '2');
+        expect(plate).toHaveAttribute('data-mode', 'preview');
+      },
+      { timeout: 2500 }
+    );
+
+    // Reorienting part bumps its meshVersion so BuildPlate3D re-fetches the STL mesh
+    const reorientSpy = vi.spyOn(api, 'reorientJobPart').mockResolvedValueOnce(BASE_JOB);
+    act(() => {
+      capturedBuildPlateProps[capturedBuildPlateProps.length - 1].onReorientPart?.(101);
+    });
+    await waitFor(() => {
+      expect(reorientSpy).toHaveBeenCalledWith(77, 101);
+      expect(plate).toHaveAttribute('data-part-versions', '101:2');
+    });
   });
 });

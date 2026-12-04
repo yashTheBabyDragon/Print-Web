@@ -1633,7 +1633,11 @@ export function BuildPlate3D({
     const startedInFlight: Array<[string, Promise<CachedGeometryEntry>]> = [];
     setLoadingMesh(true);
 
-    const fetchGeometry = (meshUrl: string, cacheKey: string): Promise<CachedGeometryEntry> => {
+    const fetchGeometry = (
+      meshUrl: string,
+      cacheKey: string,
+      meshVersion?: number
+    ): Promise<CachedGeometryEntry> => {
       const existing = geometryCacheRef.current.get(cacheKey);
       if (existing) return Promise.resolve(existing);
 
@@ -1641,7 +1645,7 @@ export function BuildPlate3D({
       if (inflight) return inflight;
 
       const promise = (async () => {
-        const buffer = await api.fetchPartMeshBuffer(meshUrl);
+        const buffer = await api.fetchPartMeshBuffer(meshUrl, meshVersion);
         if (cancelled) {
           throw new Error('Cancelled');
         }
@@ -1679,7 +1683,7 @@ export function BuildPlate3D({
           missingParts.map(async (part) => {
             const requestUrl = buildPartMeshUrl(part.meshUrl, fullMesh);
             const cacheKey = `${requestUrl}:${part.meshVersion}`;
-            const entry = await fetchGeometry(requestUrl, cacheKey);
+            const entry = await fetchGeometry(requestUrl, cacheKey, part.meshVersion);
             return { part, cacheKey, entry };
           })
         );
@@ -1933,7 +1937,7 @@ export function BuildPlate3D({
 
     (async () => {
       try {
-        const gcodeText = await api.fetchJobGcodeText(jobId);
+        const gcodeText = await api.fetchJobGcodeText(jobId, sliceVersion);
         if (cancelled) return;
         const singlePart = partsRef.current.length === 1 ? partsRef.current[0] : null;
         const parsed = parseGcode(gcodeText, {

@@ -193,8 +193,6 @@ export function StudentWorkspace({
   const [supportsEnabled, setSupportsEnabled] = useState(true);
   const [boundsSummary, setBoundsSummary] = useState<PlateBoundsSummary>(EMPTY_BOUNDS_SUMMARY);
   const [sliceStale, setSliceStale] = useState(false);
-  const sliceStaleRef = useRef(sliceStale);
-  sliceStaleRef.current = sliceStale;
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('prepare');
   const [sliceVersion, setSliceVersion] = useState(0);
   const [previewState, setPreviewState] = useState<PreviewStatusState>({
@@ -300,7 +298,7 @@ export function StudentWorkspace({
     const nextParts = jobToPlateParts(
       draftToLoad,
       draftToLoad.slot_id || 0,
-      undefined,
+      platePartsRef.current,
       undefined,
       true
     );
@@ -330,11 +328,13 @@ export function StudentWorkspace({
         if (!active || jobRef.current?.id !== latest.id) return;
         setJob(latest);
         if (latest.status === 'SLICED') {
-          if (!sliceStaleRef.current) {
-            setSliceVersion((v) => v + 1);
-            setWorkspaceMode('preview');
-          }
+          setSliceStale(false);
+          setSliceVersion((v) => v + 1);
+          setWorkspaceMode('preview');
         } else if (latest.status === 'SLICE_FAILED') {
+          if (latest.gcode_filename) {
+            setSliceStale(true);
+          }
           setError(latest.slice_error || t.workspace.sliceFailedFallback);
         }
       } catch {
@@ -708,9 +708,10 @@ export function StudentWorkspace({
         setSliceStale(false);
         setSliceVersion((v) => v + 1);
         setWorkspaceMode('preview');
-      } else if (sliced.status === 'SLICING_QUEUED' || sliced.status === 'SLICING') {
-        setSliceStale(false);
       } else if (sliced.status === 'SLICE_FAILED') {
+        if (sliced.gcode_filename) {
+          setSliceStale(true);
+        }
         setError(sliced.slice_error || t.workspace.sliceFailedFallback);
       }
     } catch (err) {
