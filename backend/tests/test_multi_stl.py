@@ -64,8 +64,8 @@ def _make_stl_bytes(extents=(20.0, 20.0, 15.0)) -> bytes:
 
 
 def _make_heavy_stl_bytes(radius: float = 15.0) -> tuple[bytes, int]:
-    mesh = trimesh.creation.uv_sphere(radius=radius, count=[260, 260])
-    assert len(mesh.faces) > 125_000
+    mesh = trimesh.creation.uv_sphere(radius=radius, count=[325, 325])
+    assert len(mesh.faces) > 405_000
     buf = io.BytesIO()
     mesh.export(buf, file_type="stl")
     return buf.getvalue(), len(mesh.faces)
