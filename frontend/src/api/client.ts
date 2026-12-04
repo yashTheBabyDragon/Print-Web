@@ -44,6 +44,14 @@ import type {
   SetupTestFdmResponse,
   SetupTestOrcaResponse,
   SliceQueueStats,
+  SlicerEnrollmentToken,
+  SlicerEnrollmentTokenCreatedResponse,
+  SlicerEnrollmentTokenCreatePayload,
+  SlicerNode,
+  SlicerNodeCreatedResponse,
+  SlicerNodeCreatePayload,
+  SlicerNodePatchPayload,
+  SlicerNodeTestResult,
   StudentAccount,
   SystemSettings,
   SystemUpdateStatus,
@@ -609,6 +617,40 @@ export const api = {
     request<UpdateJobStatus>('/api/admin/system/update-trigger', {
       method: 'POST',
       body: JSON.stringify(targetVersion ? { target_version: targetVersion } : {}),
+    }),
+
+  // Admin: Remote Slicer Nodes & Enrollment Tokens
+  adminGetSlicerNodes: () => request<SlicerNode[]>('/api/admin/slicer-nodes'),
+  adminCreateSlicerNode: (data: SlicerNodeCreatePayload) =>
+    request<SlicerNodeCreatedResponse>('/api/admin/slicer-nodes', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  adminUpdateSlicerNode: (nodeId: number, data: SlicerNodePatchPayload) =>
+    request<SlicerNode>(`/api/admin/slicer-nodes/${nodeId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  adminRotateSlicerNodeToken: (nodeId: number) =>
+    request<SlicerNodeCreatedResponse>(`/api/admin/slicer-nodes/${nodeId}/rotate-token`, {
+      method: 'POST',
+    }),
+  adminTestSlicerNode: (nodeId: number) =>
+    request<SlicerNodeTestResult>(`/api/admin/slicer-nodes/${nodeId}/test`, {
+      method: 'POST',
+    }),
+  adminDeleteSlicerNode: (nodeId: number) =>
+    request<void>(`/api/admin/slicer-nodes/${nodeId}`, { method: 'DELETE' }),
+  adminGetSlicerEnrollmentTokens: () =>
+    request<SlicerEnrollmentToken[]>('/api/admin/slicer-enrollment-tokens'),
+  adminCreateSlicerEnrollmentToken: (data: SlicerEnrollmentTokenCreatePayload) =>
+    request<SlicerEnrollmentTokenCreatedResponse>('/api/admin/slicer-enrollment-tokens', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  adminDeleteSlicerEnrollmentToken: (tokenId: number) =>
+    request<void>(`/api/admin/slicer-enrollment-tokens/${tokenId}`, {
+      method: 'DELETE',
     }),
 
   // Admin: FilamentAPI
