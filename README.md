@@ -18,11 +18,12 @@ Print-Web is a self-service 3D printing portal for 3D Print Lab with a French/En
 - Role-based access control (Student, Teacher, Admin) with permission presets and per-user overrides.
 - OrcaSlicer `.json` and selective PrusaSlicer `.ini` profile import, bound to printers and MMU slots.
 - Live printer and MMU slot sync with FDM Monster and [FilamentAPI](https://github.com/weegeeday/FilamentAPI).
+- Remote OrcaSlicer node support for offloading slicing across Docker, Kubernetes, or multi-host deployments with token authentication and node enrollment.
 - Docker Compose production stack (`postgres:16-alpine`, FastAPI backend, Nginx frontend) with pre-built `linux/amd64` and `linux/arm64` images on GHCR.
 
 ## Supported Architectures
 
-Pre-built container images in GitHub Container Registry (`ghcr.io/yashthebabydragon/print-web-backend` and `ghcr.io/yashthebabydragon/print-web-frontend`) support:
+Pre-built container images in GitHub Container Registry (`ghcr.io/yashthebabydragon/print-web-backend`, `ghcr.io/yashthebabydragon/print-web-frontend`, and `ghcr.io/yashthebabydragon/print-web-slicer-node` — see [slicer-node/README.md](slicer-node/README.md)) support:
 
 | Architecture | Targets |
 | --- | --- |

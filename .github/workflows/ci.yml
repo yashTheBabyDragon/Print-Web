@@ -66,10 +66,38 @@ jobs:
       - name: Type-check & build
         run: npm run build
 
+  slicer-node:
+    name: Build & Test Slicer Node
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: slicer-node
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: slicer-node/pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev]"
+
+      - name: Run tests
+        run: pytest -v
+
+      - name: Validate shell scripts
+        run: bash -n install.sh
+
   docker:
     name: Build Docker Image (${{ matrix.service }} / ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    needs: [backend, frontend]
+    needs: [backend, frontend, slicer-node]
     strategy:
       fail-fast: false
       matrix:
@@ -95,6 +123,18 @@ jobs:
           - service: frontend
             context: ./frontend
             file: frontend/Dockerfile
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - service: slicer-node
+            context: .
+            file: slicer-node/Dockerfile
+            arch: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - service: slicer-node
+            context: .
+            file: slicer-node/Dockerfile
             arch: arm64
             runner: ubuntu-24.04-arm
             platform: linux/arm64

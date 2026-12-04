@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+from datetime import timezone
 from pathlib import Path
 from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from app.models import JobStatus, PrintJob, Printer, PrinterSlot, SystemSettings, User
+from app.models import (
+    JobStatus,
+    PrintJob,
+    Printer,
+    PrinterSlot,
+    SlicerEnrollmentToken,
+    SlicerNode,
+    SystemSettings,
+    User,
+    utcnow,
+)
 from app.schemas import (
     AdminPrinterOut,
     BoundingBoxOut,
@@ -16,9 +27,12 @@ from app.schemas import (
     JobUsedFilamentOut,
     PrinterOut,
     PrinterSlotOut,
+    SlicerEnrollmentTokenOut,
+    SlicerNodeOut,
     SystemSettingsOut,
 )
 from app.services.budget import compute_budget_check
+from app.services.remote_slicer import mask_slicer_token
 from app.services.slice_queue import slice_queue
 
 
@@ -279,6 +293,52 @@ def serialize_settings(sys_settings: SystemSettings) -> SystemSettingsOut:
         slicer_mode=slicer_mode,  # type: ignore[arg-type]
         orca_cli_path=sys_settings.orca_cli_path,
         max_concurrent_slices=max(1, min(4, int(getattr(sys_settings, "max_concurrent_slices", 2) or 2))),
+        remote_slicing_mode=getattr(sys_settings, "remote_slicing_mode", "local") or "local",  # type: ignore[arg-type]
         filament_api_enabled=sys_settings.filament_api_enabled,
         filament_api_url=sys_settings.filament_api_url,
+    )
+
+
+def serialize_slicer_node(node: SlicerNode) -> SlicerNodeOut:
+    raw_token = node.api_token or ""
+    status_val = node.status if node.status in ("online", "degraded", "offline", "unknown") else "unknown"
+    return SlicerNodeOut(
+        id=node.id,
+        name=node.name,
+        base_url=node.base_url,
+        api_token_masked=mask_slicer_token(raw_token),
+        has_api_token=bool(raw_token),
+        is_enabled=bool(node.is_enabled),
+        max_concurrency=int(node.max_concurrency),
+        priority=int(node.priority),
+        status=status_val,  # type: ignore[arg-type]
+        orca_version=node.orca_version,
+        node_version=node.node_version,
+        active_slices=int(node.active_slices or 0),
+        last_seen_at=node.last_seen_at,
+        last_error=node.last_error,
+        created_at=node.created_at,
+        updated_at=node.updated_at,
+    )
+
+
+def serialize_enrollment_token(tok: SlicerEnrollmentToken) -> SlicerEnrollmentTokenOut:
+    now = utcnow()
+    exp = tok.expires_at
+    if exp is not None and exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    is_expired = exp is not None and exp <= now
+    is_exhausted = tok.max_uses is not None and tok.uses_count >= tok.max_uses
+    is_revoked = tok.revoked_at is not None
+    is_active = not (is_revoked or is_expired or is_exhausted)
+    return SlicerEnrollmentTokenOut(
+        id=tok.id,
+        label=tok.label,
+        token_prefix=tok.token_prefix,
+        max_uses=tok.max_uses,
+        uses_count=int(tok.uses_count or 0),
+        expires_at=tok.expires_at,
+        revoked_at=tok.revoked_at,
+        is_active=is_active,
+        created_at=tok.created_at,
     )

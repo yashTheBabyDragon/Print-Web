@@ -50,6 +50,7 @@ class SliceQueueManager:
         self._active_jobs: set[int] = set()
         self._workers: list[threading.Thread] = []
         self._max_workers = max(1, min(4, int(max_workers)))
+        self._remote_extra_workers = 0
         self._max_queue_size = max(1, int(max_queue_size))
         self._running = False
         self._enqueue_seq = 0
@@ -75,9 +76,12 @@ class SliceQueueManager:
         except Exception as exc:
             logger.warning("Failed to recover stale slicing jobs on startup: %s", exc)
 
+    def _effective_max_workers_locked(self) -> int:
+        return self._max_workers + self._remote_extra_workers
+
     def _spawn_workers_locked(self) -> None:
         self._workers = [w for w in self._workers if w.is_alive()]
-        while len(self._workers) < self._max_workers:
+        while len(self._workers) < self._effective_max_workers_locked():
             self._worker_counter += 1
             t = threading.Thread(
                 target=self._worker_loop,
@@ -128,6 +132,16 @@ class SliceQueueManager:
         clamped = max(1, min(4, int(n)))
         with self._cond:
             self._max_workers = clamped
+            if self._running:
+                self._spawn_workers_locked()
+            self._cond.notify_all()
+        return clamped
+
+    def set_remote_concurrency(self, extra: int) -> int:
+        """Update extra worker slots contributed by active remote slicer nodes (clamped 0..16)."""
+        clamped = max(0, min(16, int(extra)))
+        with self._cond:
+            self._remote_extra_workers = clamped
             if self._running:
                 self._spawn_workers_locked()
             self._cond.notify_all()
@@ -198,7 +212,7 @@ class SliceQueueManager:
             task: Optional[SliceTask] = None
             with self._cond:
                 while self._running:
-                    if len(self._workers) > self._max_workers:
+                    if len(self._workers) > self._effective_max_workers_locked():
                         if me in self._workers:
                             self._workers.remove(me)
                         return

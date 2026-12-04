@@ -23,6 +23,7 @@ import type {
   UpdateJobStatus,
 } from '../../types/api';
 import { translateApiError } from '../../utils/errors';
+import { AdminRemoteSlicersPanel } from './AdminRemoteSlicersPanel';
 
 const DEBIAN_UPDATE_CMD = 'sudo /opt/print-web/deploy/update-from-release.sh';
 
@@ -44,7 +45,7 @@ export function AdminSettingsTab({
   onError,
 }: AdminSettingsTabProps) {
   const { t } = useI18n();
-  const [subTab, setSubTab] = useState<'quotas' | 'integrations' | 'updates'>(() =>
+  const [subTab, setSubTab] = useState<'quotas' | 'integrations' | 'remoteSlicers' | 'updates'>(() =>
     canManageSettings ? 'quotas' : 'updates'
   );
   const [form, setForm] = useState<SystemSettings | null>(settings);
@@ -242,7 +243,7 @@ export function AdminSettingsTab({
   const activeUpdateBusy =
     triggeringUpdate || updateJob?.state === 'queued' || updateJob?.state === 'updating';
 
-  const effectiveSubTab: 'quotas' | 'integrations' | 'updates' =
+  const effectiveSubTab: 'quotas' | 'integrations' | 'remoteSlicers' | 'updates' =
     !canManageSettings && canManageUpdates
       ? 'updates'
       : subTab === 'updates' && !canManageUpdates
@@ -283,6 +284,19 @@ export function AdminSettingsTab({
               }`}
             >
               {t.admin.settings.subTabs.integrations}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveSubTab === 'remoteSlicers'}
+              onClick={() => setSubTab('remoteSlicers')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                effectiveSubTab === 'remoteSlicers'
+                  ? 'bg-white text-[#111318] shadow-sm dark:bg-[#1D2027] dark:text-[#F4F5F7]'
+                  : 'text-[#5B616E] hover:text-[#111318] dark:text-[#9399A6] dark:hover:text-[#F4F5F7]'
+              }`}
+            >
+              {t.admin.settings.subTabs.remoteSlicers}
             </button>
           </>
         )}
@@ -695,6 +709,10 @@ export function AdminSettingsTab({
         </button>
       </div>
     </form>
+    )}
+
+    {canManageSettings && effectiveSubTab === 'remoteSlicers' && (
+      <AdminRemoteSlicersPanel settings={settings} onReload={onReload} onError={onError} />
     )}
 
     {/* Software Version & On-Demand Updates */}

@@ -160,6 +160,7 @@ from app.services.serializers import (
     serialize_job,
     serialize_settings,
 )
+from app.services.remote_slicer import compute_remote_concurrency_bonus
 from app.services.slice_queue import slice_queue
 from app.services.slicer import SlicerError, probe_orcaslicer, validate_orca_cli_path
 from app.services.updater import check_latest_github_release, trigger_update
@@ -3661,6 +3662,8 @@ def admin_patch_settings(
             ) from exc
     if "max_concurrent_slices" in fields and body.max_concurrent_slices is not None:
         sys_settings.max_concurrent_slices = body.max_concurrent_slices
+    if "remote_slicing_mode" in fields and body.remote_slicing_mode is not None:
+        sys_settings.remote_slicing_mode = body.remote_slicing_mode
     if "filament_api_enabled" in fields and body.filament_api_enabled is not None:
         sys_settings.filament_api_enabled = body.filament_api_enabled
     if "filament_api_url" in fields and body.filament_api_url is not None:
@@ -3669,6 +3672,7 @@ def admin_patch_settings(
     db.commit()
     db.refresh(sys_settings)
     slice_queue.set_max_workers(sys_settings.max_concurrent_slices)
+    slice_queue.set_remote_concurrency(compute_remote_concurrency_bonus(db))
     return serialize_settings(sys_settings)
 
 

@@ -1,0 +1,123 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: slicer-node-secret
+  labels:
+    app.kubernetes.io/name: print-web-slicer-node
+type: Opaque
+stringData:
+  # Option A: Static shared bearer token (generate with `openssl rand -hex 32`)
+  SLICER_NODE_API_TOKEN: "replace-with-strong-random-token"
+  # Option B: Self-registration enrollment token (comment out SLICER_NODE_API_TOKEN if auto-generating)
+  SLICER_NODE_ENROLLMENT_TOKEN: ""
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: print-web-slicer-node
+  labels:
+    app.kubernetes.io/name: print-web-slicer-node
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: print-web-slicer-node
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: print-web-slicer-node
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: slicer-node
+          image: ghcr.io/yashthebabydragon/print-web-slicer-node:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          env:
+            - name: SLICER_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SLICER_NODE_MODE
+              value: "orcaslicer"
+            - name: SLICER_NODE_MAX_CONCURRENCY
+              value: "2"
+            - name: SLICER_NODE_DEFAULT_TIMEOUT
+              value: "180"
+            - name: SLICER_NODE_MAX_UPLOAD_MB
+              value: "200"
+            - name: SLICER_NODE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: slicer-node-secret
+                  key: SLICER_NODE_API_TOKEN
+                  optional: true
+            - name: SLICER_NODE_ENROLLMENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: slicer-node-secret
+                  key: SLICER_NODE_ENROLLMENT_TOKEN
+                  optional: true
+            # Uncomment below for self-registration with Print-Web server:
+            # - name: PRINT_WEB_SERVER_URL
+            #   value: "http://print-web-backend.default.svc.cluster.local:8000"
+            # - name: SLICER_NODE_ADVERTISE_URL
+            #   value: "http://print-web-slicer-node.default.svc.cluster.local:8090"
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "1Gi"
+            limits:
+              cpu: "4000m"
+              memory: "4Gi"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: print-web-slicer-node
+  labels:
+    app.kubernetes.io/name: print-web-slicer-node
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: print-web-slicer-node
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+      protocol: TCP

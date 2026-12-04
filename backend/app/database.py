@@ -163,6 +163,10 @@ def _migrate_common_columns(eng) -> None:
                     conn.execute(
                         text("ALTER TABLE system_settings ADD COLUMN max_concurrent_slices INTEGER NOT NULL DEFAULT 2")
                     )
+                if "remote_slicing_mode" not in settings_cols:
+                    conn.execute(
+                        text("ALTER TABLE system_settings ADD COLUMN remote_slicing_mode VARCHAR(32) NOT NULL DEFAULT 'local'")
+                    )
 
             printer_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(printers)"))}
             if printer_cols and "is_manual" not in printer_cols:
@@ -193,6 +197,7 @@ def _migrate_common_columns(eng) -> None:
                 ("system_settings", "setup_token_hash", "VARCHAR(128)"),
                 ("system_settings", "setup_token_expires_at", "TIMESTAMPTZ"),
                 ("system_settings", "max_concurrent_slices", "INTEGER NOT NULL DEFAULT 2"),
+                ("system_settings", "remote_slicing_mode", "VARCHAR(32) NOT NULL DEFAULT 'local'"),
                 ("printers", "is_manual", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("users", "hierarchy_rank", "INTEGER NOT NULL DEFAULT 50"),
             )

@@ -30,6 +30,12 @@ jobs:
           pip install ".[dev]"
           pytest -v
 
+      - name: Run slicer-node tests
+        working-directory: slicer-node
+        run: |
+          pip install ".[dev]"
+          pytest -v
+
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -48,6 +54,7 @@ jobs:
         run: |
           bash -n deploy/install-debian.sh
           bash -n deploy/update-from-release.sh
+          bash -n slicer-node/install.sh
 
   publish:
     name: Publish GitHub Release
