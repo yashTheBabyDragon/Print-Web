@@ -967,6 +967,7 @@ class SystemSettingsOut(BaseModel):
     slicer_mode: Literal["mock", "orcaslicer"]
     orca_cli_path: str
     max_concurrent_slices: int = 2
+    remote_slicing_mode: Literal["local", "remote_preferred", "remote_only"] = "local"
     filament_api_enabled: bool
     filament_api_url: str
 
@@ -983,8 +984,154 @@ class SystemSettingsPatch(BaseModel):
     slicer_mode: Optional[Literal["mock", "orcaslicer"]] = None
     orca_cli_path: Optional[str] = Field(default=None, min_length=1, max_length=255)
     max_concurrent_slices: Optional[int] = Field(default=None, ge=1, le=4)
+    remote_slicing_mode: Optional[Literal["local", "remote_preferred", "remote_only"]] = None
     filament_api_enabled: Optional[bool] = None
     filament_api_url: Optional[str] = Field(default=None, max_length=255)
+
+
+# --- Remote Slicer Nodes & Enrollment ---
+
+
+class SlicerNodeOut(BaseModel):
+    id: int
+    name: str
+    base_url: str
+    api_token_masked: str
+    has_api_token: bool
+    is_enabled: bool
+    max_concurrency: int
+    priority: int
+    status: Literal["online", "degraded", "offline", "unknown"]
+    orca_version: Optional[str] = None
+    node_version: Optional[str] = None
+    active_slices: int
+    last_seen_at: Optional[datetime] = None
+    last_error: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SlicerNodeCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str = Field(min_length=1, max_length=255)
+    api_token: Optional[str] = Field(default=None, max_length=255)
+    max_concurrency: int = Field(default=2, ge=1, le=16)
+    priority: int = Field(default=100, ge=1, le=10000)
+    is_enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Node name cannot be blank")
+        return cleaned
+
+
+class SlicerNodePatch(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    base_url: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    api_token: Optional[str] = Field(default=None, max_length=255)
+    max_concurrency: Optional[int] = Field(default=None, ge=1, le=16)
+    priority: Optional[int] = Field(default=None, ge=1, le=10000)
+    is_enabled: Optional[bool] = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Node name cannot be blank")
+        return cleaned
+
+
+class SlicerNodeCreatedOut(BaseModel):
+    node: SlicerNodeOut
+    api_token: str
+
+
+class SlicerNodeTestOut(BaseModel):
+    ok: bool
+    status: str
+    orca_ready: bool = False
+    orca_version: Optional[str] = None
+    node_version: Optional[str] = None
+    active_slices: int = 0
+    max_concurrency: int = 0
+    latency_ms: Optional[float] = None
+    detail: str
+
+
+class SlicerEnrollmentTokenOut(BaseModel):
+    id: int
+    label: str
+    token_prefix: str
+    max_uses: Optional[int] = None
+    uses_count: int
+    expires_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
+    is_active: bool
+    created_at: datetime
+
+
+class SlicerEnrollmentTokenCreate(BaseModel):
+    label: str = Field(min_length=1, max_length=120)
+    max_uses: Optional[int] = Field(default=None, ge=1, le=10000)
+    expires_in_hours: Optional[int] = Field(default=24, ge=1, le=8760)
+
+    @field_validator("label")
+    @classmethod
+    def validate_label(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Label cannot be blank")
+        return cleaned
+
+
+class SlicerEnrollmentTokenCreatedOut(BaseModel):
+    token: SlicerEnrollmentTokenOut
+    raw_token: str
+
+
+class SlicerNodeRegisterRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str = Field(min_length=1, max_length=255)
+    api_token: str = Field(min_length=8, max_length=255)
+    max_concurrency: int = Field(default=2, ge=1, le=16)
+    priority: int = Field(default=100, ge=1, le=10000)
+    orca_version: Optional[str] = Field(default=None, max_length=64)
+    node_version: Optional[str] = Field(default=None, max_length=64)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Node name cannot be blank")
+        return cleaned
+
+
+class SlicerNodeRegisterOut(BaseModel):
+    node_id: int
+    name: str
+    status: str
+    heartbeat_interval_seconds: int = 30
+
+
+class SlicerNodeHeartbeatRequest(BaseModel):
+    status: Literal["online", "degraded"]
+    orca_version: Optional[str] = Field(default=None, max_length=64)
+    node_version: Optional[str] = Field(default=None, max_length=64)
+    active_slices: int = Field(default=0, ge=0, le=1000)
+    max_concurrency: Optional[int] = Field(default=None, ge=1, le=16)
+
+
+class SlicerNodeHeartbeatOut(BaseModel):
+    ok: bool = True
+    node_id: int
+    is_enabled: bool
 
 
 # --- Setup Wizard & Slice Queue ---

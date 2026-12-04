@@ -92,7 +92,47 @@ class SystemSettings(Base):
     setup_token_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     setup_token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     max_concurrent_slices: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    remote_slicing_mode: Mapped[str] = mapped_column(String(32), default="local", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class SlicerNode(Base):
+    """Registered remote OrcaSlicer worker node."""
+
+    __tablename__ = "slicer_nodes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True, index=True, nullable=False)
+    base_url: Mapped[str] = mapped_column(String(255), nullable=False)
+    api_token_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    api_token: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    orca_version: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    node_version: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    active_slices: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class SlicerEnrollmentToken(Base):
+    """Pre-shared enrollment token allowing remote slicer nodes to self-register."""
+
+    __tablename__ = "slicer_enrollment_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    token_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
+    max_uses: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    uses_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class DAWhitelist(Base):

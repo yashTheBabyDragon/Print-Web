@@ -22,6 +22,11 @@ import trimesh
 
 from app.config import detect_orca_cli_path, detect_orca_resources_profiles_dirs, settings
 from app.models import OrcaProfile, Printer, PrinterSlot, SystemSettings
+from app.services.remote_slicer import (
+    RemoteSlicerInputError,
+    RemoteSlicerUnavailableError,
+    remote_dispatcher,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2279,6 +2284,82 @@ class OrcaSlicerCliAdapter:
             except subprocess.CalledProcessError as exc:
                 raise SlicerError(f"OrcaSlicer orient failed: {exc.stderr or exc.stdout}") from exc
 
+    def _run_slice_or_remote(
+        self,
+        *,
+        context: str,
+        input_3mf: Path,
+        out_dir: Path,
+        output_gcode_path: Path,
+        machine_profile: Optional[OrcaProfile],
+        process_profile: Optional[OrcaProfile],
+        filament_profile: Optional[OrcaProfile] = None,
+        filament_profiles: Optional[list[OrcaProfile]] = None,
+        remote_slicing_mode: str = "local",
+        allow_local_fallback: bool = True,
+    ) -> Optional[str]:
+        """Run slicing on a remote node and/or local OrcaSlicer CLI according to remote_slicing_mode."""
+        mode = (remote_slicing_mode or "local").strip()
+        if mode in ("remote_preferred", "remote_only"):
+            fil_paths: list[Path] = []
+            if filament_profiles:
+                fil_paths = [
+                    Path(p.file_path) for p in filament_profiles if p is not None and p.file_path
+                ]
+            elif filament_profile is not None and filament_profile.file_path:
+                fil_paths = [Path(filament_profile.file_path)]
+
+            try:
+                dispatch_res = remote_dispatcher.dispatch_slice(
+                    model_path=input_3mf,
+                    output_gcode_path=output_gcode_path,
+                    machine_profile_path=(
+                        Path(machine_profile.file_path)
+                        if machine_profile is not None and machine_profile.file_path
+                        else None
+                    ),
+                    process_profile_path=(
+                        Path(process_profile.file_path)
+                        if process_profile is not None and process_profile.file_path
+                        else None
+                    ),
+                    filament_profile_paths=fil_paths,
+                )
+                return dispatch_res.node_name
+            except RemoteSlicerInputError as exc:
+                raise SlicerError(f"Remote slicer rejected input: {exc}") from exc
+            except RemoteSlicerUnavailableError as exc:
+                if mode == "remote_only":
+                    raise SlicerError(f"Remote slicing failed (remote_only mode): {exc}") from exc
+                logger.warning(
+                    "Remote slicing unavailable during %s (%s); falling back locally",
+                    context,
+                    exc,
+                )
+                if not allow_local_fallback:
+                    raise
+
+        cmd = self.build_slice_command(
+            input_3mf,
+            out_dir,
+            machine_profile,
+            process_profile,
+            filament_profile=filament_profile,
+            filament_profiles=filament_profiles,
+        )
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
+        except FileNotFoundError as exc:
+            raise SlicerError(f"OrcaSlicer binary not found at '{self.cli_path}'") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise SlicerError(f"OrcaSlicer slice timed out after {exc.timeout}s") from exc
+        except subprocess.CalledProcessError as exc:
+            raise SlicerError(f"OrcaSlicer slice failed: {exc.stderr or exc.stdout}") from exc
+
+        self._log_orcaslicer_output(context, proc)
+        self._write_gcode_from_output_dir(out_dir, output_gcode_path)
+        return None
+
     def slice_mesh(
         self,
         oriented_stl_path: Path,
@@ -2296,8 +2377,10 @@ class OrcaSlicerCliAdapter:
         quat_w: float = 1.0,
         scale: float = 1.0,
         supports_enabled: bool = True,
+        remote_slicing_mode: str = "local",
+        allow_local_fallback: bool = True,
     ) -> SliceResult:
-        """Bake transform, validate bounds, package single-color MMU .3mf at printable_area center, and invoke OrcaSlicer CLI."""
+        """Bake transform, validate bounds, package single-color MMU .3mf at printable_area center, and slice."""
         transformed, bounds = self._geom_helper.apply_transform(
             oriented_stl_path=oriented_stl_path,
             pos_x_mm=pos_x_mm,
@@ -2347,27 +2430,20 @@ class OrcaSlicerCliAdapter:
                 is_multicolor=False,
                 bed_offset_xy=bed_center,
             )
-            cmd = self.build_slice_command(
-                input_3mf,
-                out_dir,
-                effective_machine,
-                effective_process,
-                effective_filament,
+            remote_node_name = self._run_slice_or_remote(
+                context="slice_mesh",
+                input_3mf=input_3mf,
+                out_dir=out_dir,
+                output_gcode_path=output_gcode_path,
+                machine_profile=effective_machine,
+                process_profile=effective_process,
+                filament_profile=effective_filament,
+                remote_slicing_mode=remote_slicing_mode,
+                allow_local_fallback=allow_local_fallback,
             )
 
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
-            except FileNotFoundError as exc:
-                raise SlicerError(f"OrcaSlicer binary not found at '{self.cli_path}'") from exc
-            except subprocess.TimeoutExpired as exc:
-                raise SlicerError(f"OrcaSlicer slice timed out after {exc.timeout}s") from exc
-            except subprocess.CalledProcessError as exc:
-                raise SlicerError(f"OrcaSlicer slice failed: {exc.stderr or exc.stdout}") from exc
-
-            self._log_orcaslicer_output("slice_mesh", proc)
-
-            self._write_gcode_from_output_dir(out_dir, output_gcode_path)
-
+        if remote_node_name:
+            preview = f"{preview} [remote:{remote_node_name}]"
         grams, minutes, layers = self._parse_orca_gcode_metrics(output_gcode_path)
         return SliceResult(
             estimated_grams=grams,
@@ -2386,8 +2462,10 @@ class OrcaSlicerCliAdapter:
         output_gcode_path: Path,
         printer: Printer,
         supports_enabled: bool = True,
+        remote_slicing_mode: str = "local",
+        allow_local_fallback: bool = True,
     ) -> SliceResult:
-        """Transform and validate all parts, package multi-object .3mf, and invoke OrcaSlicer CLI."""
+        """Transform and validate all parts, package multi-object .3mf, and slice."""
         if not parts:
             raise SlicerError("At least one part is required for slicing")
 
@@ -2410,6 +2488,8 @@ class OrcaSlicerCliAdapter:
                 quat_w=p.quat_w,
                 scale=p.scale,
                 supports_enabled=supports_enabled,
+                remote_slicing_mode=remote_slicing_mode,
+                allow_local_fallback=allow_local_fallback,
             )
 
         transformed_items: list[tuple[trimesh.Trimesh, int]] = []
@@ -2503,13 +2583,6 @@ class OrcaSlicerCliAdapter:
                 is_multicolor=is_multicolor,
                 bed_offset_xy=bed_center,
             )
-            cmd = self.build_slice_command(
-                input_3mf,
-                out_dir,
-                effective_machine,
-                effective_process,
-                filament_profiles=effective_filaments or None,
-            )
             preview = self.format_command_preview(
                 machine_profile,
                 process_profile,
@@ -2520,19 +2593,20 @@ class OrcaSlicerCliAdapter:
                 filament_profiles=effective_filaments or None,
             )
 
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
-            except FileNotFoundError as exc:
-                raise SlicerError(f"OrcaSlicer binary not found at '{self.cli_path}'") from exc
-            except subprocess.TimeoutExpired as exc:
-                raise SlicerError(f"OrcaSlicer slice timed out after {exc.timeout}s") from exc
-            except subprocess.CalledProcessError as exc:
-                raise SlicerError(f"OrcaSlicer slice failed: {exc.stderr or exc.stdout}") from exc
+            remote_node_name = self._run_slice_or_remote(
+                context="slice_plate",
+                input_3mf=input_3mf,
+                out_dir=out_dir,
+                output_gcode_path=output_gcode_path,
+                machine_profile=effective_machine,
+                process_profile=effective_process,
+                filament_profiles=effective_filaments or None,
+                remote_slicing_mode=remote_slicing_mode,
+                allow_local_fallback=allow_local_fallback,
+            )
 
-            self._log_orcaslicer_output("slice_plate", proc)
-
-            self._write_gcode_from_output_dir(out_dir, output_gcode_path)
-
+        if remote_node_name:
+            preview = f"{preview} [remote:{remote_node_name}]"
         grams, minutes, layers = self._parse_orca_gcode_metrics(output_gcode_path)
         return SliceResult(
             estimated_grams=grams,
@@ -2630,25 +2704,35 @@ def run_slice(
         machine_p, process_p, filament_p, slot.slot_index, supports_enabled=supports_enabled
     )
 
-    if not settings.dev_seed or sys_settings.slicer_mode == "orcaslicer":
+    remote_mode = (getattr(sys_settings, "remote_slicing_mode", "local") or "local").strip()
+    use_local_orca = (not settings.dev_seed) or (sys_settings.slicer_mode == "orcaslicer")
+
+    if remote_mode in ("remote_preferred", "remote_only") or use_local_orca:
         adapter = OrcaSlicerCliAdapter(cli_path=sys_settings.orca_cli_path)
-        return adapter.slice_mesh(
-            oriented_stl_path=oriented_stl_path,
-            output_gcode_path=output_gcode_path,
-            printer=printer,
-            slot=slot,
-            machine_profile=machine_p,
-            process_profile=process_p,
-            filament_profile=filament_p,
-            pos_x_mm=pos_x_mm,
-            pos_y_mm=pos_y_mm,
-            quat_x=quat_x,
-            quat_y=quat_y,
-            quat_z=quat_z,
-            quat_w=quat_w,
-            scale=scale,
-            supports_enabled=supports_enabled,
-        )
+        allow_local_orca_fallback = use_local_orca if remote_mode == "remote_preferred" else True
+        try:
+            return adapter.slice_mesh(
+                oriented_stl_path=oriented_stl_path,
+                output_gcode_path=output_gcode_path,
+                printer=printer,
+                slot=slot,
+                machine_profile=machine_p,
+                process_profile=process_p,
+                filament_profile=filament_p,
+                pos_x_mm=pos_x_mm,
+                pos_y_mm=pos_y_mm,
+                quat_x=quat_x,
+                quat_y=quat_y,
+                quat_z=quat_z,
+                quat_w=quat_w,
+                scale=scale,
+                supports_enabled=supports_enabled,
+                remote_slicing_mode=remote_mode,
+                allow_local_fallback=allow_local_orca_fallback,
+            )
+        except RemoteSlicerUnavailableError:
+            if remote_mode != "remote_preferred" or use_local_orca:
+                raise
 
     density = float(slot.filament.density_g_cm3) if slot.filament else 1.24
     return MockTrimeshSlicer().slice_mesh(
@@ -2698,14 +2782,24 @@ def run_slice_plate(
             supports_enabled=supports_enabled,
         )
 
-    if not settings.dev_seed or sys_settings.slicer_mode == "orcaslicer":
+    remote_mode = (getattr(sys_settings, "remote_slicing_mode", "local") or "local").strip()
+    use_local_orca = (not settings.dev_seed) or (sys_settings.slicer_mode == "orcaslicer")
+
+    if remote_mode in ("remote_preferred", "remote_only") or use_local_orca:
         adapter = OrcaSlicerCliAdapter(cli_path=sys_settings.orca_cli_path)
-        return adapter.slice_plate(
-            parts=parts,
-            output_gcode_path=output_gcode_path,
-            printer=printer,
-            supports_enabled=supports_enabled,
-        )
+        allow_local_orca_fallback = use_local_orca if remote_mode == "remote_preferred" else True
+        try:
+            return adapter.slice_plate(
+                parts=parts,
+                output_gcode_path=output_gcode_path,
+                printer=printer,
+                supports_enabled=supports_enabled,
+                remote_slicing_mode=remote_mode,
+                allow_local_fallback=allow_local_orca_fallback,
+            )
+        except RemoteSlicerUnavailableError:
+            if remote_mode != "remote_preferred" or use_local_orca:
+                raise
 
     primary_slot = parts[0].slot
     machine_p, process_p, filament_p = resolve_profiles_for_slot(printer, primary_slot)

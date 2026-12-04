@@ -18,12 +18,13 @@ from starlette.middleware.gzip import GZipMiddleware
 from app.config import DEFAULT_JWT_SECRET, settings
 from app.database import SessionLocal, init_db
 from app.models import JobStatus, PrintJob
-from app.routers import admin, auth, jobs, printers, samples, setup
+from app.routers import admin, auth, jobs, printers, samples, setup, slicer_nodes
 from app.seed import seed_database
 from app.services.budget import get_system_settings
 from app.services.drafts import purge_expired_drafts
 from app.services.fdm_monster import poll_fdm_monster_once
 from app.services.filament_api import poll_filament_api_once
+from app.services.remote_slicer import compute_remote_concurrency_bonus, poll_slicer_nodes_once
 from app.services.slice_queue import slice_queue
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,8 @@ async def _fdm_poller_loop() -> None:
             with SessionLocal() as db:
                 await poll_fdm_monster_once(db)
                 await poll_filament_api_once(db)
+                await poll_slicer_nodes_once(db)
+                slice_queue.set_remote_concurrency(compute_remote_concurrency_bonus(db))
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -102,8 +105,14 @@ async def lifespan(_app: FastAPI):
             db.commit()
         sys_settings = get_system_settings(db)
         max_slice_workers = max(1, min(4, int(getattr(sys_settings, "max_concurrent_slices", 2) or 2)))
+        try:
+            await poll_slicer_nodes_once(db)
+        except Exception as exc:
+            logger.warning("Startup remote slicer poll error: %s", exc)
+        remote_bonus = compute_remote_concurrency_bonus(db)
 
     slice_queue.start(max_workers=max_slice_workers)
+    slice_queue.set_remote_concurrency(remote_bonus)
     poller_task = asyncio.create_task(_fdm_poller_loop())
     draft_purge_task = asyncio.create_task(_draft_purge_loop())
     try:
@@ -158,6 +167,8 @@ app.include_router(printers.router)
 app.include_router(samples.router)
 app.include_router(jobs.router)
 app.include_router(admin.router)
+app.include_router(slicer_nodes.admin_router)
+app.include_router(slicer_nodes.node_router)
 
 
 @app.get("/api/health", tags=["health"])

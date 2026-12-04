@@ -217,6 +217,7 @@ def test_migrate_common_columns_postgres_steady_state_no_ddl():
         ("system_settings", "setup_token_hash"),
         ("system_settings", "setup_token_expires_at"),
         ("system_settings", "max_concurrent_slices"),
+        ("system_settings", "remote_slicing_mode"),
         ("printers", "is_manual"),
         ("users", "hierarchy_rank"),
     ]
@@ -238,6 +239,7 @@ def test_migrate_common_columns_postgres_missing_hierarchy_rank_runs_alter_and_b
         ("system_settings", "setup_token_hash"),
         ("system_settings", "setup_token_expires_at"),
         ("system_settings", "max_concurrent_slices"),
+        ("system_settings", "remote_slicing_mode"),
         ("printers", "is_manual"),
     ]
     eng, executed = _make_fake_pg_engine(partial_cols, needs_backfill_row=None)
