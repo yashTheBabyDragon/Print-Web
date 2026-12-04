@@ -1872,6 +1872,44 @@ class OrcaSlicerCliAdapter:
         )
 
 
+    _XML_STREAM_CHUNK_SIZE = 20_000
+    _MAX_SUBPROCESS_LOG_CHARS = 2000
+
+    @staticmethod
+    def _weld_mesh_for_3mf(
+        raw_mesh: trimesh.Trimesh,
+        off_x: float,
+        off_y: float,
+    ) -> trimesh.Trimesh:
+        """Return a vertex-welded, non-degenerate copy of raw_mesh translated by (off_x, off_y)."""
+        welded = raw_mesh.copy()
+        if abs(off_x) > 1e-6 or abs(off_y) > 1e-6:
+            welded.apply_translation([off_x, off_y, 0.0])
+        welded.merge_vertices(merge_tex=True, merge_norm=True)
+        faces_arr = np.asarray(welded.faces)
+        if len(faces_arr) > 0:
+            non_degen_mask = (
+                (faces_arr[:, 0] != faces_arr[:, 1])
+                & (faces_arr[:, 1] != faces_arr[:, 2])
+                & (faces_arr[:, 2] != faces_arr[:, 0])
+            )
+            if not np.all(non_degen_mask):
+                welded.update_faces(non_degen_mask)
+        return welded
+
+    @classmethod
+    def _log_orcaslicer_output(cls, context: str, proc: Any) -> None:
+        """Log non-empty OrcaSlicer stdout/stderr warnings even when exit code is 0."""
+        if proc is None:
+            return
+        for stream_name in ("stdout", "stderr"):
+            text = (getattr(proc, stream_name, None) or "").strip()
+            if not text:
+                continue
+            if len(text) > cls._MAX_SUBPROCESS_LOG_CHARS:
+                text = text[: cls._MAX_SUBPROCESS_LOG_CHARS] + "... [truncated]"
+            logger.warning("OrcaSlicer %s %s: %s", context, stream_name, text)
+
     def _package_plate_3mf(
         self,
         part_meshes: list[tuple[trimesh.Trimesh, int]],
@@ -1880,7 +1918,7 @@ class OrcaSlicerCliAdapter:
         is_multicolor: bool = False,
         bed_offset_xy: tuple[float, float] = (0.0, 0.0),
     ) -> None:
-        """Create a valid 3MF archive with 1..N objects and per-object MMU extruder metadata."""
+        """Create a valid 3MF archive with 1..N welded objects and per-object MMU extruder metadata."""
         off_x, off_y = float(bed_offset_xy[0]), float(bed_offset_xy[1])
         prime_flag = "1" if is_multicolor else "0"
 
@@ -1900,71 +1938,93 @@ class OrcaSlicerCliAdapter:
             '</Relationships>\n'
         )
 
-        objects_xml: list[str] = []
         build_items_xml: list[str] = []
         settings_objects_xml: list[str] = []
-
-        for obj_id, (raw_mesh, slot_index) in enumerate(part_meshes, start=1):
-            mesh = raw_mesh
-            if abs(off_x) > 1e-6 or abs(off_y) > 1e-6:
-                mesh = raw_mesh.copy()
-                mesh.apply_translation([off_x, off_y, 0.0])
-
-            verts_xml = "\n".join(
-                f'          <vertex x="{v[0]:.6f}" y="{v[1]:.6f}" z="{v[2]:.6f}"/>'
-                for v in mesh.vertices
-            )
-            tris_xml = "\n".join(
-                f'          <triangle v1="{int(f[0])}" v2="{int(f[1])}" v3="{int(f[2])}"/>'
-                for f in mesh.faces
-            )
-            objects_xml.append(
-                f'    <object id="{obj_id}" type="model">\n'
-                '      <mesh>\n'
-                '        <vertices>\n'
-                f'{verts_xml}\n'
-                '        </vertices>\n'
-                '        <triangles>\n'
-                f'{tris_xml}\n'
-                '        </triangles>\n'
-                '      </mesh>\n'
-                '    </object>'
-            )
-            build_items_xml.append(f'    <item objectid="{obj_id}" printable="1"/>')
-            settings_objects_xml.append(
-                f'  <object id="{obj_id}">\n'
-                f'    <metadata key="extruder" value="{slot_index}"/>\n'
-                f'    <metadata key="enable_prime_tower" value="{prime_flag}"/>\n'
-                f'    <part id="1" subtype="normal_part">\n'
-                f'      <metadata key="extruder" value="{slot_index}"/>\n'
-                f'    </part>\n'
-                f'  </object>'
-            )
-
-        model_xml = (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<model unit="millimeter" xml:lang="en-US" '
-            'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
-            '  <resources>\n'
-            + "\n".join(objects_xml)
-            + '\n  </resources>\n'
-            '  <build>\n'
-            + "\n".join(build_items_xml)
-            + '\n  </build>\n'
-            '</model>\n'
-        )
-        model_settings = (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<config>\n'
-            + "\n".join(settings_objects_xml)
-            + '\n</config>\n'
-        )
 
         out_3mf.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(out_3mf, "w", zipfile.ZIP_DEFLATED) as zout:
             zout.writestr("[Content_Types].xml", content_types)
             zout.writestr("_rels/.rels", rels)
-            zout.writestr("3D/3dmodel.model", model_xml)
+
+            with zout.open("3D/3dmodel.model", "w") as model_stream:
+                model_stream.write(
+                    (
+                        '<?xml version="1.0" encoding="UTF-8"?>\n'
+                        '<model unit="millimeter" xml:lang="en-US" '
+                        'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+                        '  <resources>\n'
+                    ).encode("utf-8")
+                )
+
+                for obj_id, (raw_mesh, slot_index) in enumerate(part_meshes, start=1):
+                    welded = self._weld_mesh_for_3mf(raw_mesh, off_x, off_y)
+                    model_stream.write(
+                        (
+                            f'    <object id="{obj_id}" type="model">\n'
+                            '      <mesh>\n'
+                            '        <vertices>\n'
+                        ).encode("utf-8")
+                    )
+
+                    verts = welded.vertices
+                    for start in range(0, len(verts), self._XML_STREAM_CHUNK_SIZE):
+                        chunk = "\n".join(
+                            f'          <vertex x="{v[0]:.6f}" y="{v[1]:.6f}" z="{v[2]:.6f}"/>'
+                            for v in verts[start : start + self._XML_STREAM_CHUNK_SIZE]
+                        )
+                        model_stream.write((chunk + "\n").encode("utf-8"))
+
+                    model_stream.write(
+                        (
+                            '        </vertices>\n'
+                            '        <triangles>\n'
+                        ).encode("utf-8")
+                    )
+
+                    faces = welded.faces
+                    for start in range(0, len(faces), self._XML_STREAM_CHUNK_SIZE):
+                        chunk = "\n".join(
+                            f'          <triangle v1="{int(f[0])}" v2="{int(f[1])}" v3="{int(f[2])}"/>'
+                            for f in faces[start : start + self._XML_STREAM_CHUNK_SIZE]
+                        )
+                        model_stream.write((chunk + "\n").encode("utf-8"))
+
+                    model_stream.write(
+                        (
+                            '        </triangles>\n'
+                            '      </mesh>\n'
+                            '    </object>\n'
+                        ).encode("utf-8")
+                    )
+
+                    build_items_xml.append(f'    <item objectid="{obj_id}" printable="1"/>')
+                    settings_objects_xml.append(
+                        f'  <object id="{obj_id}">\n'
+                        f'    <metadata key="extruder" value="{slot_index}"/>\n'
+                        f'    <metadata key="enable_prime_tower" value="{prime_flag}"/>\n'
+                        f'    <part id="1" subtype="normal_part">\n'
+                        f'      <metadata key="extruder" value="{slot_index}"/>\n'
+                        f'    </part>\n'
+                        f'  </object>'
+                    )
+
+                build_body = ("\n".join(build_items_xml) + "\n") if build_items_xml else ""
+                model_stream.write(
+                    (
+                        '  </resources>\n'
+                        '  <build>\n'
+                        f'{build_body}'
+                        '  </build>\n'
+                        '</model>\n'
+                    ).encode("utf-8")
+                )
+
+            model_settings = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<config>\n'
+                + "\n".join(settings_objects_xml)
+                + '\n</config>\n'
+            )
             zout.writestr("Metadata/model_settings.config", model_settings)
 
     def _package_single_color_3mf(
@@ -2203,13 +2263,15 @@ class OrcaSlicerCliAdapter:
             )
 
             try:
-                subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
             except FileNotFoundError as exc:
                 raise SlicerError(f"OrcaSlicer binary not found at '{self.cli_path}'") from exc
             except subprocess.TimeoutExpired as exc:
                 raise SlicerError(f"OrcaSlicer slice timed out after {exc.timeout}s") from exc
             except subprocess.CalledProcessError as exc:
                 raise SlicerError(f"OrcaSlicer slice failed: {exc.stderr or exc.stdout}") from exc
+
+            self._log_orcaslicer_output("slice_mesh", proc)
 
             self._write_gcode_from_output_dir(out_dir, output_gcode_path)
 
@@ -2366,13 +2428,15 @@ class OrcaSlicerCliAdapter:
             )
 
             try:
-                subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=True)
             except FileNotFoundError as exc:
                 raise SlicerError(f"OrcaSlicer binary not found at '{self.cli_path}'") from exc
             except subprocess.TimeoutExpired as exc:
                 raise SlicerError(f"OrcaSlicer slice timed out after {exc.timeout}s") from exc
             except subprocess.CalledProcessError as exc:
                 raise SlicerError(f"OrcaSlicer slice failed: {exc.stderr or exc.stdout}") from exc
+
+            self._log_orcaslicer_output("slice_plate", proc)
 
             self._write_gcode_from_output_dir(out_dir, output_gcode_path)
 
