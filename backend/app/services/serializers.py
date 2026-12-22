@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timezone
 from pathlib import Path
 from typing import Optional
@@ -50,8 +51,19 @@ def serialize_slot(slot: PrinterSlot) -> PrinterSlotOut:
     )
 
 
+def _parse_json_or_default(raw: Optional[str], default):
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
 def serialize_printer(printer: Printer) -> PrinterOut:
     fdm_id = str(printer.fdm_monster_id or "")
+    raw_bed_status = str(getattr(printer, "bed_check_status", "unknown") or "unknown")
+    bed_status = raw_bed_status if raw_bed_status in ("unknown", "clear", "obstructed", "error") else "unknown"
     return PrinterOut(
         id=printer.id,
         name=printer.display_name or printer.name,
@@ -66,12 +78,30 @@ def serialize_printer(printer: Printer) -> PrinterOut:
         has_mmu=printer.mmu_slots_count > 1,
         is_manual=bool(getattr(printer, "is_manual", False)),
         is_fdm_linked=bool(fdm_id) and not fdm_id.startswith("manual-"),
+        bed_check_enabled=bool(getattr(printer, "bed_check_enabled", False)),
+        bed_check_status=bed_status,  # type: ignore[arg-type]
+        bed_check_confidence=getattr(printer, "bed_check_confidence", None),
+        bed_check_obstruction_score=getattr(printer, "bed_check_obstruction_score", None),
+        bed_check_last_checked_at=getattr(printer, "bed_check_last_checked_at", None),
+        bed_check_last_error=getattr(printer, "bed_check_last_error", None),
         slots=[serialize_slot(s) for s in sorted(printer.slots, key=lambda x: x.slot_index)],
     )
 
 
 def serialize_admin_printer(printer: Printer) -> AdminPrinterOut:
     base = serialize_printer(printer)
+    auth_type = str(getattr(printer, "camera_auth_type", "none") or "none")
+    if auth_type not in ("none", "basic", "bearer", "header"):
+        auth_type = "none"
+    bed_type = str(getattr(printer, "bed_check_bed_type", "auto") or "auto")
+    if bed_type not in ("auto", "smooth", "textured", "grid"):
+        bed_type = "auto"
+    ref_path = getattr(printer, "bed_check_reference_image_path", None)
+    has_ref = bool(ref_path and Path(ref_path).is_file())
+    roi_parsed = _parse_json_or_default(getattr(printer, "bed_check_roi_json", None), None)
+    zones_parsed = _parse_json_or_default(getattr(printer, "bed_check_exclusion_zones_json", None), [])
+    if not isinstance(zones_parsed, list):
+        zones_parsed = []
     return AdminPrinterOut(
         **base.model_dump(),
         display_name=printer.display_name,
@@ -79,6 +109,16 @@ def serialize_admin_printer(printer: Printer) -> AdminPrinterOut:
         machine_profile_id=printer.machine_profile_id,
         process_profile_id=printer.process_profile_id,
         filament_api_printer_id=printer.filament_api_printer_id,
+        camera_snapshot_url=getattr(printer, "camera_snapshot_url", None),
+        camera_auth_type=auth_type,  # type: ignore[arg-type]
+        camera_auth_username=getattr(printer, "camera_auth_username", None),
+        has_camera_auth_secret=bool(getattr(printer, "camera_auth_secret", None)),
+        camera_auth_header_name=getattr(printer, "camera_auth_header_name", None),
+        bed_check_roi=roi_parsed if isinstance(roi_parsed, list) else None,
+        bed_check_exclusion_zones=zones_parsed,
+        bed_check_sensitivity=float(getattr(printer, "bed_check_sensitivity", 0.5) or 0.5),
+        bed_check_bed_type=bed_type,  # type: ignore[arg-type]
+        has_bed_check_reference_image=has_ref,
     )
 
 
@@ -296,6 +336,10 @@ def serialize_settings(sys_settings: SystemSettings) -> SystemSettingsOut:
         remote_slicing_mode=getattr(sys_settings, "remote_slicing_mode", "local") or "local",  # type: ignore[arg-type]
         filament_api_enabled=sys_settings.filament_api_enabled,
         filament_api_url=sys_settings.filament_api_url,
+        bed_check_enabled=bool(getattr(sys_settings, "bed_check_enabled", False)),
+        bed_check_url=str(getattr(sys_settings, "bed_check_url", "http://bedcheck-cv:8000") or "http://bedcheck-cv:8000"),
+        bed_check_fail_closed=bool(getattr(sys_settings, "bed_check_fail_closed", True)),
+        bed_check_poll_interval_seconds=max(15, int(getattr(sys_settings, "bed_check_poll_interval_seconds", 60) or 60)),
     )
 
 

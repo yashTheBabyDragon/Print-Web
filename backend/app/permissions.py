@@ -24,6 +24,7 @@ class Permission(str, Enum):
     PRINTERS_MANAGE_SLOTS = "printers:manage_slots"
     PRINTERS_EDIT = "printers:edit"
     PRINTERS_CREATE_DELETE = "printers:create_delete"
+    PRINTERS_OVERRIDE_BED_CHECK = "printers:override_bed_check"
 
     # Filaments Editor
     FILAMENTS_VIEW = "filaments:view"
@@ -110,6 +111,7 @@ PERMISSION_CATALOG: list[tuple[Permission, str, str, bool]] = [
     (Permission.PRINTERS_MANAGE_SLOTS, "lab", "printers", False),
     (Permission.PRINTERS_EDIT, "lab", "printers", False),
     (Permission.PRINTERS_CREATE_DELETE, "lab", "printers", False),
+    (Permission.PRINTERS_OVERRIDE_BED_CHECK, "lab", "printers", False),
     (Permission.FILAMENTS_VIEW, "lab", "filaments", False),
     (Permission.FILAMENTS_EDIT, "lab", "filaments", False),
     (Permission.FILAMENTS_CREATE_DELETE, "lab", "filaments", False),
@@ -153,6 +155,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
             Permission.STUDENTS_RESET_PASSWORD,
             Permission.APPROVALS_JOBS_OWN,
             Permission.APPROVALS_ACCOUNTS_OWN,
+            Permission.PRINTERS_OVERRIDE_BED_CHECK,
         }
     ),
     "tech": frozenset(
@@ -168,6 +171,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
             Permission.PRINTERS_MANAGE_SLOTS,
             Permission.PRINTERS_EDIT,
             Permission.PRINTERS_CREATE_DELETE,
+            Permission.PRINTERS_OVERRIDE_BED_CHECK,
             Permission.FILAMENTS_VIEW,
             Permission.FILAMENTS_EDIT,
             Permission.FILAMENTS_CREATE_DELETE,
@@ -211,6 +215,7 @@ PERMISSION_PRESET_DEFS: dict[str, PresetDefinition] = {
             Permission.FILAMENTS_VIEW.value,
             Permission.FILAMENTS_EDIT.value,
             Permission.APPROVALS_JOBS_ALL.value,
+            Permission.PRINTERS_OVERRIDE_BED_CHECK.value,
         ),
     ),
     "coordinator": PresetDefinition(
@@ -225,6 +230,7 @@ PERMISSION_PRESET_DEFS: dict[str, PresetDefinition] = {
             Permission.STUDENTS_RESET_PASSWORD.value,
             Permission.APPROVALS_JOBS_ALL.value,
             Permission.APPROVALS_ACCOUNTS_ALL.value,
+            Permission.PRINTERS_OVERRIDE_BED_CHECK.value,
             Permission.ACCOUNTS_VIEW.value,
             Permission.ACCOUNTS_CREATE_TECH.value,
             Permission.ACCOUNTS_EDIT_PERMISSIONS.value,

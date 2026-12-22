@@ -1,7 +1,7 @@
 import { Check } from 'lucide-react';
 import type { Printer } from '../types/api';
 import { useI18n } from '../i18n';
-import { PrinterStatusBadge } from './StatusBadge';
+import { BedCheckStatusBadge, PrinterStatusBadge } from './StatusBadge';
 
 interface PrinterSelectorProps {
   printers: Printer[];
@@ -71,6 +71,9 @@ export function PrinterSelector({
 
               <div className="flex shrink-0 flex-col items-end gap-0.5">
                 <PrinterStatusBadge status={printer.status} />
+                {printer.bed_check_enabled && (
+                  <BedCheckStatusBadge status={printer.bed_check_status} />
+                )}
                 {printer.queue_count > 0 && (
                   <span className="text-[11px] tabular-nums text-[#5B616E] dark:text-[#9399A6]">
                     {printer.queue_count} {t.workspace.queueCount}

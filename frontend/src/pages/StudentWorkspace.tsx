@@ -12,10 +12,11 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { formatMinutes, useI18n } from '../i18n';
 import type {
+  BedCheckBlockedErrorDetail,
   JobDetail,
   JobStatus,
   PartTransformSync,
@@ -26,6 +27,7 @@ import type {
 } from '../types/api';
 import { translateApiError } from '../utils/errors';
 import { ApprovalModal } from '../components/ApprovalModal';
+import { BedCheckBlockedModal } from '../components/BedCheckBlockedModal';
 import {
   BuildPlate3D,
   type MeshTransformState,
@@ -218,6 +220,7 @@ export function StudentWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [approvalModalOpen, setApprovalModalOpen] = useState(false);
+  const [bedCheckBlocked, setBedCheckBlocked] = useState<BedCheckBlockedErrorDetail | null>(null);
   const [mobilePrinterOpen, setMobilePrinterOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -778,12 +781,16 @@ export function StudentWorkspace({
     }
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (overrideBedCheck = false) => {
     if (!job) return;
+    const forceOverride = overrideBedCheck === true;
     setError(null);
     setSubmitting(true);
     try {
-      const submitted = await api.submitJob(job.id);
+      const submitted = forceOverride
+        ? await api.submitJob(job.id, { overrideBedCheck: true })
+        : await api.submitJob(job.id);
+      setBedCheckBlocked(null);
       setJob(submitted);
       setSuccessMsg(
         submitted.status === 'PRINTING'
@@ -793,7 +800,16 @@ export function StudentWorkspace({
       await refreshUser();
       await loadPrintersAndSamples();
     } catch (err) {
-      setError(translateApiError(err, t));
+      if (
+        err instanceof ApiError &&
+        (err.code === 'BED_NOT_CLEAR' || err.code === 'BED_CHECK_UNAVAILABLE') &&
+        err.detail
+      ) {
+        setBedCheckBlocked(err.detail as unknown as BedCheckBlockedErrorDetail);
+        await loadPrintersAndSamples();
+      } else {
+        setError(translateApiError(err, t));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -1542,7 +1558,7 @@ export function StudentWorkspace({
                               previewState.loading ||
                               !previewState.ready
                             }
-                            onClick={handleSubmit}
+                            onClick={() => void handleSubmit(false)}
                             className="btn-primary min-h-[44px] w-full py-2.5"
                           >
                             {submitting && <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />}
@@ -1623,6 +1639,16 @@ export function StudentWorkspace({
           exceedsGramsBy={job?.budget_check?.exceeds_grams_by ?? 0}
           exceedsMinutesBy={job?.budget_check?.exceeds_minutes_by ?? 0}
           teachers={user?.teachers ?? EMPTY_TEACHERS}
+        />
+      )}
+
+      {bedCheckBlocked && (
+        <BedCheckBlockedModal
+          detail={bedCheckBlocked}
+          busy={submitting}
+          onClose={() => setBedCheckBlocked(null)}
+          onRetry={() => handleSubmit(false)}
+          onOverride={bedCheckBlocked.can_override ? () => handleSubmit(true) : undefined}
         />
       )}
     </div>

@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import {
+  Camera,
   CheckCircle2,
   FileCode2,
   FlaskConical,
@@ -26,8 +27,9 @@ import type {
   TestSliceResult,
 } from '../../types/api';
 import { translateApiError } from '../../utils/errors';
-import { PrinterStatusBadge } from '../StatusBadge';
+import { BedCheckStatusBadge, PrinterStatusBadge } from '../StatusBadge';
 import { AddPrinterModal } from './AddPrinterModal';
+import { BedCheckCalibrationModal } from './BedCheckCalibrationModal';
 
 interface AdminPrintersTabProps {
   printers: AdminPrinter[];
@@ -78,6 +80,8 @@ export function AdminPrintersTab({
   // Add / Catalog modal state
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [catalogTargetPrinter, setCatalogTargetPrinter] = useState<AdminPrinter | null>(null);
+  const [bedCheckPrinter, setBedCheckPrinter] = useState<AdminPrinter | null>(null);
+  const [checkingBedPrinterId, setCheckingBedPrinterId] = useState<number | null>(null);
 
   // Unified OrcaSlicer JSON Profiles sub-tab state
   const [pName, setPName] = useState('');
@@ -189,6 +193,18 @@ export function AdminPrintersTab({
       onError(translateApiError(err, t));
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleQuickBedCheck = async (printer: AdminPrinter) => {
+    setCheckingBedPrinterId(printer.id);
+    try {
+      await api.adminRunPrinterBedCheck(printer.id, { debug: false });
+      await onReload();
+    } catch (err) {
+      onError(translateApiError(err, t));
+    } finally {
+      setCheckingBedPrinterId(null);
     }
   };
 
@@ -528,6 +544,9 @@ export function AdminPrintersTab({
                           <option value="klipper">Klipper</option>
                         </select>
                         <PrinterStatusBadge status={printer.status} />
+                        {printer.bed_check_enabled && (
+                          <BedCheckStatusBadge status={printer.bed_check_status} />
+                        )}
                         <span
                           className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
                             isLinked
@@ -543,6 +562,29 @@ export function AdminPrintersTab({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2.5">
+                        {printer.bed_check_enabled && (
+                          <button
+                            type="button"
+                            disabled={checkingBedPrinterId === printer.id}
+                            onClick={() => void handleQuickBedCheck(printer)}
+                            className="btn-secondary py-1.5 text-xs"
+                          >
+                            {checkingBedPrinterId === printer.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3.5 w-3.5 text-[#00A7D9]" />
+                            )}
+                            {t.bedCheck.admin.checkNowBtn}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setBedCheckPrinter(printer)}
+                          className="btn-secondary py-1.5 text-xs"
+                        >
+                          <Camera className="h-3.5 w-3.5 text-[#00A7D9]" />
+                          {t.bedCheck.admin.calibrateBtn}
+                        </button>
                         {canEditPrinters && (
                           <button
                             type="button"
@@ -1071,6 +1113,15 @@ export function AdminPrintersTab({
         onCompleted={onReload}
         onError={onError}
       />
+
+      {bedCheckPrinter && (
+        <BedCheckCalibrationModal
+          printer={printers.find((p) => p.id === bedCheckPrinter.id) ?? bedCheckPrinter}
+          canEdit={canEditPrinters}
+          onClose={() => setBedCheckPrinter(null)}
+          onSaved={onReload}
+        />
+      )}
     </div>
   );
 }

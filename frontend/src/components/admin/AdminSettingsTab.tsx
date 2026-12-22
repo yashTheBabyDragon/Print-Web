@@ -15,6 +15,7 @@ import {
 import { api } from '../../api/client';
 import { useI18n } from '../../i18n';
 import type {
+  BedCheckHealth,
   FilamentApiHealth,
   SetupTestFdmResponse,
   SetupTestOrcaResponse,
@@ -54,6 +55,8 @@ export function AdminSettingsTab({
   const [savedToast, setSavedToast] = useState(false);
   const [testingFilamentApi, setTestingFilamentApi] = useState(false);
   const [filamentApiTest, setFilamentApiTest] = useState<FilamentApiHealth | null>(null);
+  const [testingBedCheck, setTestingBedCheck] = useState(false);
+  const [bedCheckTest, setBedCheckTest] = useState<BedCheckHealth | null>(null);
   const [testingFdm, setTestingFdm] = useState(false);
   const [fdmTest, setFdmTest] = useState<SetupTestFdmResponse | null>(null);
   const [testingOrca, setTestingOrca] = useState(false);
@@ -138,6 +141,13 @@ export function AdminSettingsTab({
         ),
         filament_api_enabled: form.filament_api_enabled,
         filament_api_url: form.filament_api_url,
+        bed_check_enabled: Boolean(form.bed_check_enabled),
+        bed_check_url: form.bed_check_url ?? 'http://bedcheck-cv:8000',
+        bed_check_fail_closed: form.bed_check_fail_closed ?? true,
+        bed_check_poll_interval_seconds: Math.max(
+          15,
+          Math.min(3600, Number(form.bed_check_poll_interval_seconds ?? 60))
+        ),
       };
       if (apiKeyInput.trim()) {
         payload.fdm_monster_api_key = apiKeyInput.trim();
@@ -190,6 +200,24 @@ export function AdminSettingsTab({
       });
     } finally {
       setTestingFilamentApi(false);
+    }
+  };
+
+  const handleTestBedCheck = async () => {
+    if (!form) return;
+    setTestingBedCheck(true);
+    setBedCheckTest(null);
+    try {
+      const res = await api.adminTestBedCheck(form.bed_check_url);
+      setBedCheckTest(res);
+    } catch (err) {
+      setBedCheckTest({
+        ok: false,
+        status: 'error',
+        error: translateApiError(err, t),
+      });
+    } finally {
+      setTestingBedCheck(false);
     }
   };
 
@@ -690,6 +718,117 @@ export function AdminSettingsTab({
                 ))}
               </div>
             )}
+          </div>
+        )}
+      </div>
+
+      {/* BedCheckCV Integration */}
+      <div className="studio-surface p-5 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-[#111318] dark:text-[#F4F5F7]">
+            {t.admin.settings.bedCheckTitle}
+          </h2>
+          <p className="mt-1 text-xs text-[#5B616E] dark:text-[#9399A6]">
+            {t.admin.settings.bedCheckDesc}
+          </p>
+        </div>
+
+        <label className="flex cursor-pointer items-center gap-2 text-sm text-[#111318] dark:text-[#F4F5F7]">
+          <input
+            type="checkbox"
+            checked={Boolean(form.bed_check_enabled)}
+            onChange={(e) => setForm({ ...form, bed_check_enabled: e.target.checked })}
+            className="h-4 w-4 rounded"
+          />
+          <span>{t.admin.settings.bedCheckEnabled}</span>
+        </label>
+
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+          <div className="flex-1">
+            <label className="mb-1.5 block text-xs font-medium text-[#5B616E] dark:text-[#9399A6]">
+              {t.admin.settings.bedCheckUrl}
+            </label>
+            <input
+              type="text"
+              value={form.bed_check_url ?? 'http://bedcheck-cv:8000'}
+              placeholder="http://bedcheck-cv:8000"
+              onChange={(e) => setForm({ ...form, bed_check_url: e.target.value })}
+              className="studio-input font-mono text-xs"
+            />
+          </div>
+          <button
+            type="button"
+            disabled={testingBedCheck || !(form.bed_check_url ?? '').trim()}
+            onClick={handleTestBedCheck}
+            className="btn-secondary shrink-0 px-3.5 py-2 text-xs"
+          >
+            {testingBedCheck ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Plug className="h-3.5 w-3.5" />
+            )}
+            {testingBedCheck ? t.admin.settings.bedCheckTesting : t.admin.settings.bedCheckTestBtn}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-black/[0.07] bg-black/[0.02] p-3 text-xs dark:border-white/[0.08] dark:bg-white/[0.03]">
+            <input
+              type="checkbox"
+              checked={form.bed_check_fail_closed ?? true}
+              onChange={(e) => setForm({ ...form, bed_check_fail_closed: e.target.checked })}
+              className="mt-0.5 h-4 w-4 rounded"
+            />
+            <div>
+              <div className="font-medium text-[#111318] dark:text-[#F4F5F7]">
+                {t.admin.settings.bedCheckFailClosed}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[#5B616E] dark:text-[#9399A6]">
+                {t.admin.settings.bedCheckFailClosedDesc}
+              </div>
+            </div>
+          </label>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-[#5B616E] dark:text-[#9399A6]">
+              {t.admin.settings.bedCheckPollInterval}
+            </label>
+            <input
+              type="number"
+              min={15}
+              max={3600}
+              value={form.bed_check_poll_interval_seconds ?? 60}
+              onChange={(e) =>
+                setForm({ ...form, bed_check_poll_interval_seconds: Number(e.target.value) })
+              }
+              className="studio-input text-xs tabular-nums"
+            />
+          </div>
+        </div>
+
+        {bedCheckTest && (
+          <div
+            className={`rounded-xl px-3.5 py-2.5 text-xs ${
+              bedCheckTest.ok
+                ? 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
+                : 'bg-rose-500/12 text-rose-800 dark:text-rose-300'
+            }`}
+          >
+            <div className="flex items-center gap-1.5 font-medium">
+              {bedCheckTest.ok ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              ) : (
+                <XCircle className="h-4 w-4 shrink-0" />
+              )}
+              <span>
+                {bedCheckTest.ok
+                  ? t.admin.settings.bedCheckTestOk.replace(
+                      '{opencv}',
+                      bedCheckTest.opencv_version || 'OpenCV'
+                    )
+                  : `${t.admin.settings.bedCheckTestFail}${bedCheckTest.error ? `: ${bedCheckTest.error}` : ''}`}
+              </span>
+            </div>
           </div>
         )}
       </div>
