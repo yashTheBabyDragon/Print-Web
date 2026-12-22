@@ -131,7 +131,7 @@ def test_docker_compose_and_env_examples_tuning():
     ):
         assert snippet in compose
 
-    assert compose.count("driver: json-file") == 3
+    assert compose.count("driver: json-file") == 4
 
     for env_path in (
         REPO_ROOT / ".env.example",
@@ -208,6 +208,30 @@ def _make_fake_pg_engine(existing_cols: list[tuple[str, str]], needs_backfill_ro
     return _FakeEngine(), executed_sql
 
 
+_PG_BED_CHECK_COLS: list[tuple[str, str]] = [
+    ("system_settings", "bed_check_enabled"),
+    ("system_settings", "bed_check_url"),
+    ("system_settings", "bed_check_fail_closed"),
+    ("system_settings", "bed_check_poll_interval_seconds"),
+    ("printers", "bed_check_enabled"),
+    ("printers", "camera_snapshot_url"),
+    ("printers", "camera_auth_type"),
+    ("printers", "camera_auth_username"),
+    ("printers", "camera_auth_secret"),
+    ("printers", "camera_auth_header_name"),
+    ("printers", "bed_check_roi_json"),
+    ("printers", "bed_check_exclusion_zones_json"),
+    ("printers", "bed_check_sensitivity"),
+    ("printers", "bed_check_bed_type"),
+    ("printers", "bed_check_reference_image_path"),
+    ("printers", "bed_check_status"),
+    ("printers", "bed_check_confidence"),
+    ("printers", "bed_check_obstruction_score"),
+    ("printers", "bed_check_last_checked_at"),
+    ("printers", "bed_check_last_error"),
+]
+
+
 def test_migrate_common_columns_postgres_steady_state_no_ddl():
     all_cols = [
         ("print_jobs", "slice_error"),
@@ -220,6 +244,7 @@ def test_migrate_common_columns_postgres_steady_state_no_ddl():
         ("system_settings", "remote_slicing_mode"),
         ("printers", "is_manual"),
         ("users", "hierarchy_rank"),
+        *_PG_BED_CHECK_COLS,
     ]
     eng, executed = _make_fake_pg_engine(all_cols, needs_backfill_row=None)
     database._migrate_common_columns(eng)
@@ -241,6 +266,7 @@ def test_migrate_common_columns_postgres_missing_hierarchy_rank_runs_alter_and_b
         ("system_settings", "max_concurrent_slices"),
         ("system_settings", "remote_slicing_mode"),
         ("printers", "is_manual"),
+        *_PG_BED_CHECK_COLS,
     ]
     eng, executed = _make_fake_pg_engine(partial_cols, needs_backfill_row=None)
     database._migrate_common_columns(eng)
