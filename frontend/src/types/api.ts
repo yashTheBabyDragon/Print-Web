@@ -36,6 +36,9 @@ export type JobStatus =
 export type PrinterType = 'klipper' | 'prusalink';
 export type PrinterStatus = 'idle' | 'printing' | 'offline' | 'error';
 export type ProfileKind = 'machine' | 'process' | 'filament';
+export type BedCheckStatus = 'unknown' | 'clear' | 'obstructed' | 'error';
+export type CameraAuthType = 'none' | 'basic' | 'bearer' | 'header';
+export type BedTypeHint = 'auto' | 'smooth' | 'textured' | 'grid';
 
 export interface AuthModeResponse {
   dev_mode: boolean;
@@ -114,6 +117,12 @@ export interface Printer {
   has_mmu: boolean;
   is_manual?: boolean;
   is_fdm_linked?: boolean;
+  bed_check_enabled?: boolean;
+  bed_check_status?: BedCheckStatus;
+  bed_check_confidence?: number | null;
+  bed_check_obstruction_score?: number | null;
+  bed_check_last_checked_at?: string | null;
+  bed_check_last_error?: string | null;
   slots: PrinterSlot[];
 }
 
@@ -286,6 +295,22 @@ export interface AdminPrinter {
   machine_profile_id: number | null;
   process_profile_id: number | null;
   filament_api_printer_id?: string | null;
+  bed_check_enabled?: boolean;
+  bed_check_status?: BedCheckStatus;
+  bed_check_confidence?: number | null;
+  bed_check_obstruction_score?: number | null;
+  bed_check_last_checked_at?: string | null;
+  bed_check_last_error?: string | null;
+  camera_snapshot_url?: string | null;
+  camera_auth_type?: CameraAuthType;
+  camera_auth_username?: string | null;
+  has_camera_auth_secret?: boolean;
+  camera_auth_header_name?: string | null;
+  bed_check_roi?: number[][] | null;
+  bed_check_exclusion_zones?: number[][][];
+  bed_check_sensitivity?: number;
+  bed_check_bed_type?: BedTypeHint;
+  has_bed_check_reference_image?: boolean;
   slots: PrinterSlot[];
 }
 
@@ -671,6 +696,10 @@ export interface SystemSettings {
   remote_slicing_mode?: RemoteSlicingMode;
   filament_api_enabled: boolean;
   filament_api_url: string;
+  bed_check_enabled?: boolean;
+  bed_check_url?: string;
+  bed_check_fail_closed?: boolean;
+  bed_check_poll_interval_seconds?: number;
 }
 
 export type SlicerNodeStatus = 'online' | 'degraded' | 'offline' | 'unknown';
@@ -862,4 +891,59 @@ export interface FilamentSyncResponse {
   synced_count: number;
   changed_count: number;
   results: FilamentSyncPrinterResult[];
+}
+
+export interface BedCheckHealth {
+  ok: boolean;
+  status: string;
+  opencv_version?: string | null;
+  error?: string | null;
+}
+
+export interface BedCheckObstruction {
+  bbox_normalized: number[];
+  bbox_warped: number[];
+  area_ratio: number;
+  score: number;
+}
+
+export interface BedCheckResult {
+  printer_id: number;
+  printer_name: string;
+  status: 'clear' | 'obstructed' | 'error';
+  is_clear?: boolean | null;
+  confidence?: number | null;
+  obstruction_score?: number | null;
+  obstructions: BedCheckObstruction[];
+  checked_at: string;
+  error?: string | null;
+  snapshot_data_url?: string | null;
+  debug_overlay_data_url?: string | null;
+  debug_info?: Record<string, unknown> | null;
+}
+
+export interface BedCheckLogEntry {
+  id: number;
+  printer_id: number;
+  printer_name: string;
+  job_id?: number | null;
+  user_id?: number | null;
+  user_name?: string | null;
+  overridden_by_id?: number | null;
+  overridden_by_name?: string | null;
+  trigger: string;
+  status: string;
+  is_clear?: boolean | null;
+  confidence?: number | null;
+  obstruction_score?: number | null;
+  obstruction_count: number;
+  error?: string | null;
+  created_at: string;
+}
+
+export interface BedCheckBlockedErrorDetail {
+  code: 'BED_NOT_CLEAR' | 'BED_CHECK_UNAVAILABLE';
+  message: string;
+  bed_check?: BedCheckResult;
+  can_override?: boolean;
 }

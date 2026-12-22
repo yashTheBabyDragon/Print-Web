@@ -88,6 +88,10 @@ class SystemSettings(Base):
     orca_cli_path: Mapped[str] = mapped_column(String(255), default="orca-slicer", nullable=False)
     filament_api_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     filament_api_url: Mapped[str] = mapped_column(String(255), default="http://filament-api:8000", nullable=False)
+    bed_check_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    bed_check_url: Mapped[str] = mapped_column(String(255), default="http://bedcheck-cv:8000", nullable=False)
+    bed_check_fail_closed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    bed_check_poll_interval_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     setup_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     setup_token_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     setup_token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -301,6 +305,22 @@ class Printer(Base):
     process_profile_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("orca_profiles.id", ondelete="SET NULL"), nullable=True
     )
+    bed_check_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    camera_snapshot_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    camera_auth_type: Mapped[str] = mapped_column(String(24), default="none", nullable=False)
+    camera_auth_username: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    camera_auth_secret: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    camera_auth_header_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    bed_check_roi_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    bed_check_exclusion_zones_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    bed_check_sensitivity: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
+    bed_check_bed_type: Mapped[str] = mapped_column(String(24), default="auto", nullable=False)
+    bed_check_reference_image_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    bed_check_status: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False)
+    bed_check_confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    bed_check_obstruction_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    bed_check_last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    bed_check_last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     machine_profile: Mapped[Optional[OrcaProfile]] = relationship(
         "OrcaProfile", foreign_keys=[machine_profile_id]
@@ -458,3 +478,35 @@ class PrintJobPart(Base):
     job: Mapped[PrintJob] = relationship("PrintJob", back_populates="parts")
     slot: Mapped[PrinterSlot] = relationship("PrinterSlot")
     filament: Mapped[Optional[Filament]] = relationship("Filament")
+
+
+class BedCheckLog(Base):
+    """Audit log of automated/manual bed checks and staff overrides."""
+
+    __tablename__ = "bed_check_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    printer_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("printers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    job_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("print_jobs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    overridden_by_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    trigger: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    is_clear: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    obstruction_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    obstruction_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+
+    printer: Mapped[Printer] = relationship("Printer")
+    user: Mapped[Optional[User]] = relationship("User", foreign_keys=[user_id])
+    overridden_by: Mapped[Optional[User]] = relationship("User", foreign_keys=[overridden_by_id])

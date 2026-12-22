@@ -5,8 +5,13 @@ import type {
   ApprovalsResponse,
   AuthModeResponse,
   AuthResponse,
+  BedCheckHealth,
+  BedCheckLogEntry,
+  BedCheckResult,
+  BedTypeHint,
   BudgetRefreshRequest,
   BudgetRefreshResult,
+  CameraAuthType,
   CheckDaResponse,
   ClassBulkAddResult,
   ClassCsvResult,
@@ -70,12 +75,14 @@ const TOKEN_STORAGE_KEY = 'printweb_token';
 export class ApiError extends Error {
   status: number;
   code?: string;
+  detail?: Record<string, unknown>;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, detail?: Record<string, unknown>) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -94,11 +101,13 @@ export function setStoredToken(token: string | null): void {
 async function parseErrorResponse(res: Response): Promise<ApiError> {
   let detail = `HTTP ${res.status}`;
   let code: string | undefined;
+  let rawDetailObj: Record<string, unknown> | undefined;
   try {
     const data = await res.json();
     if (typeof data?.detail === 'string') {
       detail = data.detail;
     } else if (data?.detail && typeof data.detail === 'object') {
+      rawDetailObj = data.detail as Record<string, unknown>;
       detail = data.detail.message || data.detail.detail || JSON.stringify(data.detail);
       code = data.detail.code;
     } else if (Array.isArray(data?.detail) && data.detail.length > 0) {
@@ -111,7 +120,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
     // fallback to status text
     detail = res.statusText || detail;
   }
-  return new ApiError(detail, res.status, code);
+  return new ApiError(detail, res.status, code, rawDetailObj);
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -358,8 +367,11 @@ export const api = {
     }),
   getJob: (jobId: number) => request<JobDetail>(`/api/jobs/${jobId}`),
   getSliceQueueStats: () => request<SliceQueueStats>('/api/jobs/queue/stats'),
-  submitJob: (jobId: number) =>
-    request<JobDetail>(`/api/jobs/${jobId}/submit`, { method: 'POST' }),
+  submitJob: (jobId: number, options?: { overrideBedCheck?: boolean }) =>
+    request<JobDetail>(`/api/jobs/${jobId}/submit`, {
+      method: 'POST',
+      body: options?.overrideBedCheck ? JSON.stringify({ override_bed_check: true }) : undefined,
+    }),
   requestApproval: (jobId: number, note: string, teacherId?: number | null) =>
     request<JobDetail>(`/api/jobs/${jobId}/request-approval`, {
       method: 'POST',
@@ -396,6 +408,17 @@ export const api = {
       machine_profile_id: number | null;
       process_profile_id: number | null;
       filament_api_printer_id: string | null;
+      bed_check_enabled: boolean;
+      camera_snapshot_url: string | null;
+      camera_auth_type: CameraAuthType;
+      camera_auth_username: string | null;
+      camera_auth_secret: string | null;
+      clear_camera_auth_secret: boolean;
+      camera_auth_header_name: string | null;
+      bed_check_roi: number[][] | null;
+      bed_check_exclusion_zones: number[][][] | null;
+      bed_check_sensitivity: number;
+      bed_check_bed_type: BedTypeHint;
     }>
   ) =>
     request<AdminPrinter>(`/api/admin/printers/${printerId}`, {
@@ -590,6 +613,7 @@ export const api = {
       new_max_active_grams?: number;
       new_max_print_minutes?: number;
       admin_note?: string;
+      override_bed_check?: boolean;
     }
   ) =>
     request<JobDetail>(`/api/admin/approvals/${jobId}/decision`, {
@@ -665,6 +689,52 @@ export const api = {
     request<FilamentSyncResponse>('/api/admin/printers/sync-filaments', {
       method: 'POST',
     }),
+
+  // Admin: BedCheckCV
+  adminTestBedCheck: (url?: string) =>
+    request<BedCheckHealth>('/api/admin/bed-check/test', {
+      method: 'POST',
+      body: JSON.stringify(url ? { url } : {}),
+    }),
+  adminFetchPrinterCameraSnapshot: async (printerId: number): Promise<string> => {
+    const token = getStoredToken();
+    const headers = new Headers();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const res = await fetch(`/api/admin/printers/${printerId}/camera-snapshot?t=${Date.now()}`, {
+      headers,
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
+  adminRunPrinterBedCheck: (
+    printerId: number,
+    options?: {
+      roi?: number[][];
+      exclusion_zones?: number[][][];
+      sensitivity?: number;
+      bed_type?: BedTypeHint;
+      debug?: boolean;
+      use_reference_image?: boolean;
+    }
+  ) =>
+    request<BedCheckResult>(`/api/admin/printers/${printerId}/bed-check`, {
+      method: 'POST',
+      body: JSON.stringify(options ?? { debug: true }),
+    }),
+  adminCaptureBedReference: (printerId: number) =>
+    request<AdminPrinter>(`/api/admin/printers/${printerId}/bed-check/reference`, {
+      method: 'POST',
+    }),
+  adminDeleteBedReference: (printerId: number) =>
+    request<AdminPrinter>(`/api/admin/printers/${printerId}/bed-check/reference`, {
+      method: 'DELETE',
+    }),
+  adminGetBedCheckLogs: (printerId: number, limit = 50) =>
+    request<BedCheckLogEntry[]>(`/api/admin/printers/${printerId}/bed-check/logs?limit=${limit}`),
 
   // Admin: Account Management & Permissions
   adminGetPermissionCatalog: () => request<PermissionCatalog>('/api/admin/permissions/catalog'),

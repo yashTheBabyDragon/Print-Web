@@ -161,6 +161,12 @@ class PrinterOut(BaseModel):
     has_mmu: bool
     is_manual: bool = False
     is_fdm_linked: bool = True
+    bed_check_enabled: bool = False
+    bed_check_status: Literal["unknown", "clear", "obstructed", "error"] = "unknown"
+    bed_check_confidence: Optional[float] = None
+    bed_check_obstruction_score: Optional[float] = None
+    bed_check_last_checked_at: Optional[datetime] = None
+    bed_check_last_error: Optional[str] = None
     slots: list[PrinterSlotOut]
 
 
@@ -170,6 +176,16 @@ class AdminPrinterOut(PrinterOut):
     machine_profile_id: Optional[int] = None
     process_profile_id: Optional[int] = None
     filament_api_printer_id: Optional[str] = None
+    camera_snapshot_url: Optional[str] = None
+    camera_auth_type: Literal["none", "basic", "bearer", "header"] = "none"
+    camera_auth_username: Optional[str] = None
+    has_camera_auth_secret: bool = False
+    camera_auth_header_name: Optional[str] = None
+    bed_check_roi: Optional[list[list[float]]] = None
+    bed_check_exclusion_zones: list[list[list[float]]] = Field(default_factory=list)
+    bed_check_sensitivity: float = 0.5
+    bed_check_bed_type: Literal["auto", "smooth", "textured", "grid"] = "auto"
+    has_bed_check_reference_image: bool = False
 
 
 class AdminPrinterCreate(BaseModel):
@@ -199,6 +215,17 @@ class AdminPrinterPatch(BaseModel):
     machine_profile_id: Optional[int] = None
     process_profile_id: Optional[int] = None
     filament_api_printer_id: Optional[str] = Field(default=None, max_length=120)
+    bed_check_enabled: Optional[bool] = None
+    camera_snapshot_url: Optional[str] = Field(default=None, max_length=500)
+    camera_auth_type: Optional[Literal["none", "basic", "bearer", "header"]] = None
+    camera_auth_username: Optional[str] = Field(default=None, max_length=120)
+    camera_auth_secret: Optional[str] = Field(default=None, max_length=500)
+    clear_camera_auth_secret: Optional[bool] = None
+    camera_auth_header_name: Optional[str] = Field(default=None, max_length=120)
+    bed_check_roi: Optional[list[list[float]]] = None
+    bed_check_exclusion_zones: Optional[list[list[list[float]]]] = None
+    bed_check_sensitivity: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    bed_check_bed_type: Optional[Literal["auto", "smooth", "textured", "grid"]] = None
 
 
 class FdmMonsterRemotePrinterOut(BaseModel):
@@ -485,6 +512,10 @@ class MyJobsResponse(BaseModel):
 class RequestApprovalBody(BaseModel):
     note: Optional[str] = Field(default=None, max_length=1000)
     teacher_id: Optional[int] = None
+
+
+class SubmitJobRequest(BaseModel):
+    override_bed_check: bool = False
 
 
 # --- Admin Filaments & Profiles ---
@@ -945,6 +976,7 @@ class ApprovalDecisionRequest(BaseModel):
     new_max_active_grams: Optional[float] = Field(default=None, gt=0.0, le=5000.0)
     new_max_print_minutes: Optional[int] = Field(default=None, gt=0, le=10080)
     admin_note: Optional[str] = Field(default=None, max_length=1000)
+    override_bed_check: bool = False
 
 
 class ApprovalsResponse(BaseModel):
@@ -970,6 +1002,10 @@ class SystemSettingsOut(BaseModel):
     remote_slicing_mode: Literal["local", "remote_preferred", "remote_only"] = "local"
     filament_api_enabled: bool
     filament_api_url: str
+    bed_check_enabled: bool = False
+    bed_check_url: str = "http://bedcheck-cv:8000"
+    bed_check_fail_closed: bool = True
+    bed_check_poll_interval_seconds: int = 60
 
 
 class SystemSettingsPatch(BaseModel):
@@ -987,6 +1023,10 @@ class SystemSettingsPatch(BaseModel):
     remote_slicing_mode: Optional[Literal["local", "remote_preferred", "remote_only"]] = None
     filament_api_enabled: Optional[bool] = None
     filament_api_url: Optional[str] = Field(default=None, max_length=255)
+    bed_check_enabled: Optional[bool] = None
+    bed_check_url: Optional[str] = Field(default=None, max_length=255)
+    bed_check_fail_closed: Optional[bool] = None
+    bed_check_poll_interval_seconds: Optional[int] = Field(default=None, ge=15, le=3600)
 
 
 # --- Remote Slicer Nodes & Enrollment ---
@@ -1257,3 +1297,66 @@ class FilamentSyncResponse(BaseModel):
     synced_count: int
     changed_count: int
     results: list[FilamentSyncPrinterResult] = Field(default_factory=list)
+
+
+# --- BedCheckCV Integration ---
+
+class BedCheckTestServiceRequest(BaseModel):
+    url: Optional[str] = Field(default=None, max_length=255)
+
+
+class BedCheckHealthOut(BaseModel):
+    ok: bool
+    status: str
+    opencv_version: Optional[str] = None
+    error: Optional[str] = None
+
+
+class BedCheckObstructionOut(BaseModel):
+    bbox_normalized: list[float] = Field(default_factory=list)
+    bbox_warped: list[int] = Field(default_factory=list)
+    area_ratio: float = 0.0
+    score: float = 0.0
+
+
+class BedCheckRunRequest(BaseModel):
+    roi: Optional[list[list[float]]] = None
+    exclusion_zones: Optional[list[list[list[float]]]] = None
+    sensitivity: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    bed_type: Optional[Literal["auto", "smooth", "textured", "grid"]] = None
+    debug: bool = True
+    use_reference_image: bool = True
+
+
+class BedCheckResultOut(BaseModel):
+    printer_id: int
+    printer_name: str
+    status: Literal["clear", "obstructed", "error"]
+    is_clear: Optional[bool] = None
+    confidence: Optional[float] = None
+    obstruction_score: Optional[float] = None
+    obstructions: list[BedCheckObstructionOut] = Field(default_factory=list)
+    checked_at: datetime
+    error: Optional[str] = None
+    snapshot_data_url: Optional[str] = None
+    debug_overlay_data_url: Optional[str] = None
+    debug_info: Optional[dict] = None
+
+
+class BedCheckLogOut(BaseModel):
+    id: int
+    printer_id: int
+    printer_name: str
+    job_id: Optional[int] = None
+    user_id: Optional[int] = None
+    user_name: Optional[str] = None
+    overridden_by_id: Optional[int] = None
+    overridden_by_name: Optional[str] = None
+    trigger: str
+    status: str
+    is_clear: Optional[bool] = None
+    confidence: Optional[float] = None
+    obstruction_score: Optional[float] = None
+    obstruction_count: int = 0
+    error: Optional[str] = None
+    created_at: datetime

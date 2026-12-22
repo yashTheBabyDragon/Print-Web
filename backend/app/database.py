@@ -167,10 +167,59 @@ def _migrate_common_columns(eng) -> None:
                     conn.execute(
                         text("ALTER TABLE system_settings ADD COLUMN remote_slicing_mode VARCHAR(32) NOT NULL DEFAULT 'local'")
                     )
+                if "bed_check_enabled" not in settings_cols:
+                    conn.execute(
+                        text("ALTER TABLE system_settings ADD COLUMN bed_check_enabled BOOLEAN NOT NULL DEFAULT 0")
+                    )
+                if "bed_check_url" not in settings_cols:
+                    conn.execute(
+                        text("ALTER TABLE system_settings ADD COLUMN bed_check_url VARCHAR(255) NOT NULL DEFAULT 'http://bedcheck-cv:8000'")
+                    )
+                if "bed_check_fail_closed" not in settings_cols:
+                    conn.execute(
+                        text("ALTER TABLE system_settings ADD COLUMN bed_check_fail_closed BOOLEAN NOT NULL DEFAULT 1")
+                    )
+                if "bed_check_poll_interval_seconds" not in settings_cols:
+                    conn.execute(
+                        text("ALTER TABLE system_settings ADD COLUMN bed_check_poll_interval_seconds INTEGER NOT NULL DEFAULT 60")
+                    )
 
             printer_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(printers)"))}
-            if printer_cols and "is_manual" not in printer_cols:
-                conn.execute(text("ALTER TABLE printers ADD COLUMN is_manual BOOLEAN NOT NULL DEFAULT 0"))
+            if printer_cols:
+                if "is_manual" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN is_manual BOOLEAN NOT NULL DEFAULT 0"))
+                if "bed_check_enabled" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_enabled BOOLEAN NOT NULL DEFAULT 0"))
+                if "camera_snapshot_url" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN camera_snapshot_url VARCHAR(500)"))
+                if "camera_auth_type" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN camera_auth_type VARCHAR(24) NOT NULL DEFAULT 'none'"))
+                if "camera_auth_username" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN camera_auth_username VARCHAR(120)"))
+                if "camera_auth_secret" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN camera_auth_secret VARCHAR(500)"))
+                if "camera_auth_header_name" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN camera_auth_header_name VARCHAR(120)"))
+                if "bed_check_roi_json" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_roi_json TEXT"))
+                if "bed_check_exclusion_zones_json" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_exclusion_zones_json TEXT"))
+                if "bed_check_sensitivity" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_sensitivity FLOAT NOT NULL DEFAULT 0.5"))
+                if "bed_check_bed_type" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_bed_type VARCHAR(24) NOT NULL DEFAULT 'auto'"))
+                if "bed_check_reference_image_path" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_reference_image_path VARCHAR(500)"))
+                if "bed_check_status" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_status VARCHAR(24) NOT NULL DEFAULT 'unknown'"))
+                if "bed_check_confidence" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_confidence FLOAT"))
+                if "bed_check_obstruction_score" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_obstruction_score FLOAT"))
+                if "bed_check_last_checked_at" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_last_checked_at DATETIME"))
+                if "bed_check_last_error" not in printer_cols:
+                    conn.execute(text("ALTER TABLE printers ADD COLUMN bed_check_last_error TEXT"))
 
             user_cols_common = {row[1] for row in conn.execute(text("PRAGMA table_info(users)"))}
             if user_cols_common and "hierarchy_rank" not in user_cols_common:
@@ -198,7 +247,27 @@ def _migrate_common_columns(eng) -> None:
                 ("system_settings", "setup_token_expires_at", "TIMESTAMPTZ"),
                 ("system_settings", "max_concurrent_slices", "INTEGER NOT NULL DEFAULT 2"),
                 ("system_settings", "remote_slicing_mode", "VARCHAR(32) NOT NULL DEFAULT 'local'"),
+                ("system_settings", "bed_check_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("system_settings", "bed_check_url", "VARCHAR(255) NOT NULL DEFAULT 'http://bedcheck-cv:8000'"),
+                ("system_settings", "bed_check_fail_closed", "BOOLEAN NOT NULL DEFAULT TRUE"),
+                ("system_settings", "bed_check_poll_interval_seconds", "INTEGER NOT NULL DEFAULT 60"),
                 ("printers", "is_manual", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("printers", "bed_check_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("printers", "camera_snapshot_url", "VARCHAR(500)"),
+                ("printers", "camera_auth_type", "VARCHAR(24) NOT NULL DEFAULT 'none'"),
+                ("printers", "camera_auth_username", "VARCHAR(120)"),
+                ("printers", "camera_auth_secret", "VARCHAR(500)"),
+                ("printers", "camera_auth_header_name", "VARCHAR(120)"),
+                ("printers", "bed_check_roi_json", "TEXT"),
+                ("printers", "bed_check_exclusion_zones_json", "TEXT"),
+                ("printers", "bed_check_sensitivity", "DOUBLE PRECISION NOT NULL DEFAULT 0.5"),
+                ("printers", "bed_check_bed_type", "VARCHAR(24) NOT NULL DEFAULT 'auto'"),
+                ("printers", "bed_check_reference_image_path", "VARCHAR(500)"),
+                ("printers", "bed_check_status", "VARCHAR(24) NOT NULL DEFAULT 'unknown'"),
+                ("printers", "bed_check_confidence", "DOUBLE PRECISION"),
+                ("printers", "bed_check_obstruction_score", "DOUBLE PRECISION"),
+                ("printers", "bed_check_last_checked_at", "TIMESTAMPTZ"),
+                ("printers", "bed_check_last_error", "TEXT"),
                 ("users", "hierarchy_rank", "INTEGER NOT NULL DEFAULT 50"),
             )
             hierarchy_added = False

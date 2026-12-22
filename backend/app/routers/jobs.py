@@ -41,9 +41,11 @@ from app.schemas import (
     PartTransformSync,
     RequestApprovalBody,
     SliceQueueStatsOut,
+    SubmitJobRequest,
     TransformPayload,
 )
 from app.services.arrange import ArrangePartInput, arrange_parts_2d, rotate_quat_z_90
+from app.services.bed_check import enforce_bed_check_for_print
 from app.services.budget import (
     build_user_summary,
     compute_budget_check,
@@ -1267,6 +1269,7 @@ async def slice_job(
 @router.post("/{job_id}/submit", response_model=JobDetail)
 async def submit_job(
     job_id: int,
+    body: Optional[SubmitJobRequest] = None,
     current_user: User = Depends(require_permission(Permission.SLICER_USE)),
     db: Session = Depends(get_db),
 ) -> JobDetail:
@@ -1326,6 +1329,16 @@ async def submit_job(
                 "budget_check": budget.model_dump(),
             },
         )
+
+    await enforce_bed_check_for_print(
+        db,
+        job.printer,
+        sys_settings,
+        trigger="submit",
+        actor=current_user,
+        job_id=job.id,
+        override_bed_check=bool(body.override_bed_check) if body else False,
+    )
 
     gcode_path = Path(job.sliced_output_path or "")
     try:

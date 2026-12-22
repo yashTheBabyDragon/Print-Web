@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
@@ -21,6 +21,7 @@ from app.auth import hash_password, require_super_admin
 from app.config import detect_orca_cli_path, settings
 from app.database import get_db
 from app.models import (
+    BedCheckLog,
     ClassEnrollment,
     DAWhitelist,
     Filament,
@@ -65,6 +66,11 @@ from app.schemas import (
     AdminTeacherPatch,
     ApprovalDecisionRequest,
     ApprovalsResponse,
+    BedCheckHealthOut,
+    BedCheckLogOut,
+    BedCheckResultOut,
+    BedCheckRunRequest,
+    BedCheckTestServiceRequest,
     BudgetRefreshRequest,
     BudgetRefreshResult,
     BulkEnrollRequest,
@@ -121,6 +127,18 @@ from app.schemas import (
     WhitelistCsvResult,
     WhitelistEntryCreate,
     WhitelistEntryOut,
+)
+from app.services.bed_check import (
+    BedCheckCvClient,
+    BedCheckError,
+    delete_reference_image,
+    enforce_bed_check_for_print,
+    fetch_camera_snapshot,
+    run_printer_bed_check,
+    save_reference_image,
+    validate_camera_snapshot_url,
+    validate_exclusion_zones,
+    validate_roi,
 )
 from app.services.budget import (
     get_active_grams_used,
@@ -707,6 +725,60 @@ def admin_patch_printer(
     if "filament_api_printer_id" in fields:
         cleaned_api_id = (body.filament_api_printer_id or "").strip()
         printer.filament_api_printer_id = cleaned_api_id or None
+    if "bed_check_enabled" in fields and body.bed_check_enabled is not None:
+        printer.bed_check_enabled = body.bed_check_enabled
+    if "camera_snapshot_url" in fields:
+        raw_cam_url = (body.camera_snapshot_url or "").strip()
+        if raw_cam_url:
+            try:
+                printer.camera_snapshot_url = validate_camera_snapshot_url(raw_cam_url)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "INVALID_CAMERA_URL", "message": str(exc)},
+                ) from exc
+        else:
+            printer.camera_snapshot_url = None
+    if "camera_auth_type" in fields and body.camera_auth_type is not None:
+        printer.camera_auth_type = body.camera_auth_type
+    if "camera_auth_username" in fields:
+        printer.camera_auth_username = (body.camera_auth_username or "").strip() or None
+    if "clear_camera_auth_secret" in fields and body.clear_camera_auth_secret:
+        printer.camera_auth_secret = None
+    elif "camera_auth_secret" in fields and body.camera_auth_secret is not None:
+        raw_secret = body.camera_auth_secret.strip()
+        if raw_secret and not raw_secret.startswith(("*", "\u2022")):
+            printer.camera_auth_secret = raw_secret
+    if "camera_auth_header_name" in fields:
+        printer.camera_auth_header_name = (body.camera_auth_header_name or "").strip() or None
+    if "bed_check_roi" in fields:
+        if body.bed_check_roi is None:
+            printer.bed_check_roi_json = None
+        else:
+            try:
+                validated_roi = validate_roi(body.bed_check_roi)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "INVALID_BED_ROI", "message": str(exc)},
+                ) from exc
+            printer.bed_check_roi_json = json.dumps(validated_roi)
+    if "bed_check_exclusion_zones" in fields:
+        if body.bed_check_exclusion_zones is None:
+            printer.bed_check_exclusion_zones_json = None
+        else:
+            try:
+                validated_zones = validate_exclusion_zones(body.bed_check_exclusion_zones)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "INVALID_EXCLUSION_ZONES", "message": str(exc)},
+                ) from exc
+            printer.bed_check_exclusion_zones_json = json.dumps(validated_zones)
+    if "bed_check_sensitivity" in fields and body.bed_check_sensitivity is not None:
+        printer.bed_check_sensitivity = float(body.bed_check_sensitivity)
+    if "bed_check_bed_type" in fields and body.bed_check_bed_type is not None:
+        printer.bed_check_bed_type = body.bed_check_bed_type
 
     if "mmu_slots_count" in fields and body.mmu_slots_count is not None:
         target_count = body.mmu_slots_count
@@ -3540,6 +3612,17 @@ async def admin_decide_approval(
         )
         job.printer.status = live_status
 
+    if job.printer is not None and job.printer.status != PrinterStatus.PRINTING.value:
+        await enforce_bed_check_for_print(
+            db,
+            job.printer,
+            sys_settings,
+            trigger="approval",
+            actor=staff_user,
+            job_id=job.id,
+            override_bed_check=bool(body.override_bed_check),
+        )
+
     gcode_path = Path(job.sliced_output_path or "")
     try:
         remote_id, remote_status = await adapter.queue_job(job.printer, gcode_path, job)
@@ -3668,6 +3751,14 @@ def admin_patch_settings(
         sys_settings.filament_api_enabled = body.filament_api_enabled
     if "filament_api_url" in fields and body.filament_api_url is not None:
         sys_settings.filament_api_url = body.filament_api_url.strip()
+    if "bed_check_enabled" in fields and body.bed_check_enabled is not None:
+        sys_settings.bed_check_enabled = body.bed_check_enabled
+    if "bed_check_url" in fields and body.bed_check_url is not None:
+        sys_settings.bed_check_url = body.bed_check_url.strip()
+    if "bed_check_fail_closed" in fields and body.bed_check_fail_closed is not None:
+        sys_settings.bed_check_fail_closed = body.bed_check_fail_closed
+    if "bed_check_poll_interval_seconds" in fields and body.bed_check_poll_interval_seconds is not None:
+        sys_settings.bed_check_poll_interval_seconds = int(body.bed_check_poll_interval_seconds)
 
     db.commit()
     db.refresh(sys_settings)
@@ -3736,3 +3827,216 @@ async def admin_sync_printer_filaments(
             detail={"code": "FILAMENT_API_DISABLED", "message": "FilamentAPI auto-sync is disabled in settings"},
         )
     return await sync_all_printers_filaments(db, sys_settings)
+
+
+# ---------------------------------------------------------------------------
+# BedCheckCV Integration (Automated Bed Checks)
+# ---------------------------------------------------------------------------
+
+@router.post("/bed-check/test", response_model=BedCheckHealthOut)
+async def admin_test_bed_check_service(
+    body: Optional[BedCheckTestServiceRequest] = None,
+    _admin: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+) -> BedCheckHealthOut:
+    """Test connectivity to BedCheckCV using the provided URL or saved setting."""
+    sys_settings = get_system_settings(db)
+    target_url = (body.url if body and body.url else sys_settings.bed_check_url) or ""
+    client = BedCheckCvClient(base_url=target_url)
+    return await client.check_health()
+
+
+@router.get("/printers/{printer_id}/camera-snapshot")
+async def admin_get_printer_camera_snapshot(
+    printer_id: int,
+    _admin: User = Depends(require_permission(Permission.PRINTERS_VIEW)),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Proxy a live camera snapshot for a printer without exposing camera credentials."""
+    printer = db.get(Printer, printer_id)
+    if printer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Printer not found")
+    try:
+        img_bytes, content_type = await fetch_camera_snapshot(printer)
+    except BedCheckError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "CAMERA_SNAPSHOT_ERROR", "message": str(exc)},
+        ) from exc
+    return Response(
+        content=img_bytes,
+        media_type=content_type,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/printers/{printer_id}/bed-check", response_model=BedCheckResultOut)
+async def admin_run_printer_bed_check(
+    printer_id: int,
+    body: Optional[BedCheckRunRequest] = None,
+    staff_user: User = Depends(require_permission(Permission.PRINTERS_VIEW)),
+    db: Session = Depends(get_db),
+) -> BedCheckResultOut:
+    """Run an on-demand bed check (or calibration test with unsaved ROI/parameters)."""
+    sys_settings = get_system_settings(db)
+    if not (sys_settings.bed_check_url or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "BED_CHECK_NOT_CONFIGURED", "message": "BedCheckCV URL is not configured in settings"},
+        )
+    printer = db.get(Printer, printer_id)
+    if printer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Printer not found")
+
+    roi_override = None
+    zones_override = None
+    has_unsaved_override = False
+    if body is not None:
+        if body.roi is not None:
+            try:
+                roi_override = validate_roi(body.roi)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "INVALID_BED_ROI", "message": str(exc)},
+                ) from exc
+            has_unsaved_override = True
+        if body.exclusion_zones is not None:
+            try:
+                zones_override = validate_exclusion_zones(body.exclusion_zones)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "INVALID_EXCLUSION_ZONES", "message": str(exc)},
+                ) from exc
+            has_unsaved_override = True
+        if body.sensitivity is not None or body.bed_type is not None:
+            has_unsaved_override = True
+
+    return await run_printer_bed_check(
+        db,
+        printer,
+        sys_settings,
+        trigger="manual",
+        user_id=staff_user.id,
+        roi_override=roi_override,
+        exclusion_zones_override=zones_override,
+        sensitivity_override=body.sensitivity if body else None,
+        bed_type_override=body.bed_type if body else None,
+        debug=body.debug if body is not None else True,
+        use_reference_image=body.use_reference_image if body is not None else True,
+        persist_state=not has_unsaved_override,
+        include_snapshot_data_url=True,
+    )
+
+
+@router.post("/printers/{printer_id}/bed-check/reference", response_model=AdminPrinterOut)
+async def admin_capture_bed_reference_image(
+    printer_id: int,
+    _admin: User = Depends(require_permission(Permission.PRINTERS_EDIT)),
+    db: Session = Depends(get_db),
+) -> AdminPrinterOut:
+    """Capture a live snapshot and save it as the printer's empty-bed reference image."""
+    printer = db.scalar(
+        select(Printer)
+        .where(Printer.id == printer_id)
+        .options(selectinload(Printer.slots).selectinload(PrinterSlot.filament))
+    )
+    if printer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Printer not found")
+    try:
+        img_bytes, content_type = await fetch_camera_snapshot(printer)
+    except BedCheckError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": "CAMERA_SNAPSHOT_ERROR", "message": str(exc)},
+        ) from exc
+
+    save_reference_image(printer, img_bytes, content_type)
+    db.commit()
+    db.refresh(printer)
+    return serialize_admin_printer(printer)
+
+
+@router.get("/printers/{printer_id}/bed-check/reference")
+def admin_get_bed_reference_image(
+    printer_id: int,
+    _admin: User = Depends(require_permission(Permission.PRINTERS_VIEW)),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Serve the saved empty-bed reference image for a printer."""
+    printer = db.get(Printer, printer_id)
+    if printer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Printer not found")
+    ref_path = Path(printer.bed_check_reference_image_path or "")
+    if not printer.bed_check_reference_image_path or not ref_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No reference image saved")
+    return FileResponse(path=str(ref_path), headers={"Cache-Control": "no-store"})
+
+
+@router.delete("/printers/{printer_id}/bed-check/reference", response_model=AdminPrinterOut)
+def admin_delete_bed_reference_image(
+    printer_id: int,
+    _admin: User = Depends(require_permission(Permission.PRINTERS_EDIT)),
+    db: Session = Depends(get_db),
+) -> AdminPrinterOut:
+    """Remove a printer's saved empty-bed reference image."""
+    printer = db.scalar(
+        select(Printer)
+        .where(Printer.id == printer_id)
+        .options(selectinload(Printer.slots).selectinload(PrinterSlot.filament))
+    )
+    if printer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Printer not found")
+    delete_reference_image(printer)
+    db.commit()
+    db.refresh(printer)
+    return serialize_admin_printer(printer)
+
+
+@router.get("/printers/{printer_id}/bed-check/logs", response_model=list[BedCheckLogOut])
+def admin_list_bed_check_logs(
+    printer_id: int,
+    limit: int = 50,
+    _admin: User = Depends(require_permission(Permission.PRINTERS_VIEW)),
+    db: Session = Depends(get_db),
+) -> list[BedCheckLogOut]:
+    """Return recent bed check and override audit log entries for a printer."""
+    printer = db.get(Printer, printer_id)
+    if printer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Printer not found")
+    bounded_limit = max(1, min(200, limit))
+    logs = list(
+        db.scalars(
+            select(BedCheckLog)
+            .where(BedCheckLog.printer_id == printer_id)
+            .options(
+                selectinload(BedCheckLog.user),
+                selectinload(BedCheckLog.overridden_by),
+            )
+            .order_by(BedCheckLog.created_at.desc(), BedCheckLog.id.desc())
+            .limit(bounded_limit)
+        )
+    )
+    p_name = printer.display_name or printer.name
+    return [
+        BedCheckLogOut(
+            id=log.id,
+            printer_id=log.printer_id,
+            printer_name=p_name,
+            job_id=log.job_id,
+            user_id=log.user_id,
+            user_name=log.user.name if log.user else None,
+            overridden_by_id=log.overridden_by_id,
+            overridden_by_name=log.overridden_by.name if log.overridden_by else None,
+            trigger=log.trigger,
+            status=log.status,
+            is_clear=log.is_clear,
+            confidence=log.confidence,
+            obstruction_score=log.obstruction_score,
+            obstruction_count=log.obstruction_count,
+            error=log.error,
+            created_at=log.created_at,
+        )
+        for log in logs
+    ]

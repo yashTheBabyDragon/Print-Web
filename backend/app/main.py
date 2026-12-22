@@ -20,6 +20,7 @@ from app.database import SessionLocal, init_db
 from app.models import JobStatus, PrintJob
 from app.routers import admin, auth, jobs, printers, samples, setup, slicer_nodes
 from app.seed import seed_database
+from app.services.bed_check import poll_bed_checks_once
 from app.services.budget import get_system_settings
 from app.services.drafts import purge_expired_drafts
 from app.services.fdm_monster import poll_fdm_monster_once
@@ -41,6 +42,7 @@ async def _fdm_poller_loop() -> None:
             with SessionLocal() as db:
                 await poll_fdm_monster_once(db)
                 await poll_filament_api_once(db)
+                await poll_bed_checks_once(db)
                 await poll_slicer_nodes_once(db)
                 slice_queue.set_remote_concurrency(compute_remote_concurrency_bonus(db))
         except asyncio.CancelledError:

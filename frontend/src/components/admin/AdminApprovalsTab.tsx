@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import { Check, ShieldCheck, UserCheck, X } from 'lucide-react';
-import { api } from '../../api/client';
+import { ApiError, api } from '../../api/client';
+import { BedCheckBlockedModal } from '../BedCheckBlockedModal';
 import { formatMinutes, useI18n } from '../../i18n';
 import type {
   ApprovalsResponse,
+  BedCheckBlockedErrorDetail,
   JobDetail,
   PendingAccountRequest,
   TeacherClass,
@@ -41,6 +43,11 @@ export function AdminApprovalsTab({
   const [drafts, setDrafts] = useState<
     Record<number, { grams: string; minutes: string; note: string }>
   >({});
+  const [bedCheckPending, setBedCheckPending] = useState<{
+    job: JobDetail;
+    decision: 'approve_once' | 'approve_and_raise';
+    detail: BedCheckBlockedErrorDetail;
+  } | null>(null);
 
   const pending = approvals.pending;
   const history = approvals.history;
@@ -87,7 +94,8 @@ export function AdminApprovalsTab({
 
   const handleDecision = async (
     job: JobDetail,
-    decision: 'approve_once' | 'approve_and_raise' | 'reject'
+    decision: 'approve_once' | 'approve_and_raise' | 'reject',
+    overrideBedCheck = false
   ) => {
     const d = getDraft(job);
     setBusyId(job.id);
@@ -99,10 +107,25 @@ export function AdminApprovalsTab({
         new_max_print_minutes:
           decision === 'approve_and_raise' && d.minutes ? Number(d.minutes) : undefined,
         admin_note: d.note.trim() || undefined,
+        override_bed_check: overrideBedCheck || undefined,
       });
+      setBedCheckPending(null);
       await onReload();
     } catch (err) {
-      onError(translateApiError(err, t));
+      if (
+        err instanceof ApiError &&
+        (err.code === 'BED_NOT_CLEAR' || err.code === 'BED_CHECK_UNAVAILABLE') &&
+        err.detail &&
+        decision !== 'reject'
+      ) {
+        setBedCheckPending({
+          job,
+          decision,
+          detail: err.detail as unknown as BedCheckBlockedErrorDetail,
+        });
+      } else {
+        onError(translateApiError(err, t));
+      }
     } finally {
       setBusyId(null);
     }
@@ -466,6 +489,20 @@ export function AdminApprovalsTab({
         </section>
       )}
       </>
+      )}
+
+      {bedCheckPending && (
+        <BedCheckBlockedModal
+          detail={bedCheckPending.detail}
+          busy={busyId === bedCheckPending.job.id}
+          onClose={() => setBedCheckPending(null)}
+          onRetry={() => handleDecision(bedCheckPending.job, bedCheckPending.decision, false)}
+          onOverride={
+            bedCheckPending.detail.can_override
+              ? () => handleDecision(bedCheckPending.job, bedCheckPending.decision, true)
+              : undefined
+          }
+        />
       )}
     </div>
   );
